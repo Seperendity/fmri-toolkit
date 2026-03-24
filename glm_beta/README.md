@@ -240,16 +240,16 @@ print(f"Metadata: {metadata}")
 
 The typical processing pipeline using these scripts:
 
-1. **Volume-to-Surface Conversion** (`volume_to_fs_ours_funcdata.py`)
-
-   - Converts volumetric fMRI data to surface space
-   - Transforms to fsaverage5 template
-   - Applies surface smoothing
-2. **GLM Analysis** (`glmsingle_session.py`)
+1. **GLM Analysis** (`glmsingle_session.py`)
 
    - Estimates beta coefficients for each stimulus
    - Applies denoising and regularization
    - Generates quality control figures
+2. **Volume-to-Surface Conversion** (`volume_to_fs_ours_funcdata.py`)
+
+   - Converts volumetric fMRI data to surface space
+   - Transforms to fsaverage5 template
+   - Applies surface smoothing
 3. **Beta Extraction and Masking** (`save_beta_from_fs5.py`)
 
    - Loads GLM beta coefficients
