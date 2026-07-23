@@ -1,0 +1,578 @@
+"""DICOM/BIDS discovery and initial pipeline plan generation."""
+
+from __future__ import annotations
+
+import json
+import re
+
+import numpy as np
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
+
+from .commands import CommandRunner
+from .config import PipelineConfig
+
+
+@dataclass(frozen=True)
+class DicomSeries:
+    series_number: int
+    description: str
+    protocol: str
+    modality: str
+    kind: str
+    json_path: str
+    source_dir: Optional[str]
+    file_count: Optional[int]
+    repetition_time: Optional[float]
+    echo_time: Optional[float]
+    effective_echo_spacing: Optional[float]
+    phase_encoding_direction: Optional[str]
+    slice_timing_count: int
+
+
+def classify_series(metadata: Dict[str, Any]) -> str:
+    description = str(metadata.get("SeriesDescription", "")).lower()
+    image_type = {str(item).upper() for item in metadata.get("ImageType", [])}
+    if "t1" in description and metadata.get("MRAcquisitionType") == "3D":
+        return "t1w"
+    if "task" in description and metadata.get("Modality") == "MR":
+        return "bold"
+    if "field" in description or "fmap" in description:
+        if "P" in image_type:
+            return "phasediff"
+        echo = metadata.get("EchoNumber")
+        if echo == 1:
+            return "magnitude1"
+        if echo == 2:
+            return "magnitude2"
+        return "fieldmap"
+    return "other"
+
+
+def _normalize(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", value.lower())
+
+
+def _source_directory(
+    root: Path, description: str, series_number: int
+) -> Optional[Path]:
+    candidates = sorted(path for path in root.iterdir() if path.is_dir())
+    desc_key = _normalize(description)
+    description_matches = [
+        path for path in candidates if desc_key and desc_key in _normalize(path.name)
+    ]
+    series_pattern = re.compile(rf"(?<!\d)0*{series_number}(?!\d)")
+    numbered_matches = [
+        path for path in description_matches if series_pattern.search(path.name)
+    ]
+    if len(numbered_matches) == 1:
+        return numbered_matches[0]
+    if len(description_matches) == 1:
+        return description_matches[0]
+    return None
+
+
+def load_series(
+    probe_dir: Union[Path, str], source_root: Optional[Union[Path, str]] = None
+) -> List[DicomSeries]:
+    root = Path(source_root).resolve() if source_root else None
+    series: List[DicomSeries] = []
+    for sidecar in sorted(Path(probe_dir).glob("*.json")):
+        with sidecar.open("r", encoding="utf-8") as handle:
+            metadata = json.load(handle)
+        description = str(metadata.get("SeriesDescription", ""))
+        number = int(metadata.get("SeriesNumber", -1))
+        source = _source_directory(root, description, number) if root else None
+        file_count = None
+        if source:
+            file_count = sum(1 for path in source.iterdir() if path.is_file())
+        series.append(
+            DicomSeries(
+                series_number=number,
+                description=description,
+                protocol=str(metadata.get("ProtocolName", "")),
+                modality=str(metadata.get("Modality", "")),
+                kind=classify_series(metadata),
+                json_path=str(sidecar.resolve()),
+                source_dir=str(source.resolve()) if source else None,
+                file_count=file_count,
+                repetition_time=metadata.get("RepetitionTime"),
+                echo_time=metadata.get("EchoTime"),
+                effective_echo_spacing=metadata.get("EffectiveEchoSpacing"),
+                phase_encoding_direction=metadata.get("PhaseEncodingDirection"),
+                slice_timing_count=len(metadata.get("SliceTiming", [])),
+            )
+        )
+    return series
+
+
+def discover_dicom(
+    source_root: Union[Path, str], probe_dir: Union[Path, str], runner: CommandRunner,
+) -> List[DicomSeries]:
+    source = Path(source_root).expanduser().resolve()
+    output = Path(probe_dir).expanduser().resolve()
+    if not source.is_dir():
+        raise FileNotFoundError(f"DICOM source does not exist: {source}")
+    output.mkdir(parents=True, exist_ok=True)
+    sidecars = list(output.glob("*.json"))
+    if not sidecars:
+        runner.run(
+            [
+                "dcm2niix",
+                "-b",
+                "o",
+                "-ba",
+                "y",
+                "-f",
+                "series_%s_%p",
+                "-o",
+                str(output),
+                str(source),
+            ]
+        )
+    return load_series(output, source)
+
+
+def _single_consistent(series: Iterable[DicomSeries], field: str) -> Any:
+    values = {
+        getattr(item, field) for item in series if getattr(item, field) is not None
+    }
+    return next(iter(values)) if len(values) == 1 else None
+
+
+def write_dcm2bids_config(path: Union[Path, str]) -> Path:
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "descriptions": [
+            {
+                "datatype": "anat",
+                "suffix": "T1w",
+                "criteria": {"SeriesDescription": "*t1*"},
+            },
+            {
+                "datatype": "fmap",
+                "suffix": "magnitude1",
+                "criteria": {"SidecarFilename": "*_e1.json"},
+            },
+            {
+                "datatype": "fmap",
+                "suffix": "magnitude2",
+                "criteria": {"SidecarFilename": "*_e2.json"},
+            },
+            {
+                "datatype": "fmap",
+                "suffix": "phasediff",
+                "criteria": {"SidecarFilename": "*_ph.json"},
+            },
+            {
+                "datatype": "func",
+                "suffix": "bold",
+                "custom_entities": "task-visual",
+                "criteria": {"SeriesDescription": "TASK*"},
+                "sidecar_changes": {"TaskName": "visual"},
+            },
+        ]
+    }
+    with destination.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2)
+    return destination
+
+
+def _canonical_bids_label(value: str, prefix: str) -> str:
+    label = value.removeprefix(f"{prefix}-")
+    if not label or not re.fullmatch(r"[A-Za-z0-9]+", label):
+        raise ValueError(f"invalid BIDS {prefix} label: {value!r}")
+    return f"{prefix}-{label}"
+
+
+def _normalize_run_labels(values: Iterable[str]) -> List[str]:
+    labels = []
+    for value in values:
+        text = str(value).removeprefix("run-")
+        if not text.isdigit() or int(text) < 1 or int(text) > 99:
+            raise ValueError(f"invalid run label: {value!r}")
+        labels.append(f"{int(text):02d}")
+    if len(set(labels)) != len(labels):
+        raise ValueError("selected runs must not contain duplicates")
+    return labels
+
+
+def _inspect_design(
+    path: Path, detected_runs: int, dicom_volumes: Optional[int]
+) -> Dict[str, Any]:
+    result: Dict[str, Any] = {
+        "status": "missing",
+        "shape": None,
+        "runs": None,
+        "timepoints": None,
+        "conditions": None,
+        "events_per_run": None,
+        "issues": [],
+        "inferred_drop_last_trs": None,
+    }
+    if not path.is_file():
+        result["issues"].append("design file does not exist")
+        return result
+    try:
+        array = np.load(path, mmap_mode="r")
+    except (OSError, ValueError) as error:
+        result["status"] = "conflict"
+        result["issues"].append(f"cannot load design: {error}")
+        return result
+    result["shape"] = list(array.shape)
+    if array.ndim == 4 and array.shape[0] == 1:
+        runs = array[0]
+    elif array.ndim == 3:
+        runs = array
+    else:
+        result["status"] = "conflict"
+        result["issues"].append("unsupported design shape")
+        return result
+    result["runs"] = int(runs.shape[0])
+    result["timepoints"] = int(runs.shape[1])
+    result["conditions"] = int(runs.shape[2])
+    events_per_run = [int(np.count_nonzero(run)) for run in runs]
+    result["events_per_run"] = events_per_run
+    if runs.shape[0] != detected_runs:
+        result["issues"].append(
+            f"design has {runs.shape[0]} runs but DICOM discovery found {detected_runs}"
+        )
+    if not np.isfinite(runs).all():
+        result["issues"].append("design contains NaN or Inf")
+    if not np.isin(runs, (0, 1)).all():
+        result["issues"].append("design is not binary")
+    if np.any(np.count_nonzero(runs, axis=2) > 1):
+        result["issues"].append("design has overlapping conditions within a TR")
+    if any(events != 105 for events in events_per_run):
+        result["issues"].append("each design run must contain 105 events")
+    if dicom_volumes is not None:
+        result["inferred_drop_last_trs"] = dicom_volumes - int(runs.shape[1])
+        if result["inferred_drop_last_trs"] < 0:
+            result["issues"].append(
+                "design has more timepoints than the detected BOLD volumes"
+            )
+    result["status"] = "auto_verified" if not result["issues"] else "conflict"
+    return result
+
+
+def build_sample_plan(
+    *,
+    source_root: Union[Path, str],
+    workdir: Union[Path, str],
+    subject: str,
+    session: str,
+    design_path: Optional[Union[Path, str]],
+    series: List[DicomSeries],
+    selected_runs: List[str],
+    dataset_id: Optional[str] = None,
+    authors: Optional[List[str]] = None,
+    freesurfer_subject: Optional[str] = None,
+    external_t1: Optional[Union[Path, str]] = None,
+    shared_anatomy: Optional[Mapping[str, str]] = None,
+    slice_timing_file: Optional[Union[Path, str]] = None,
+) -> PipelineConfig:
+    root = Path(source_root).expanduser().resolve()
+    subject = _canonical_bids_label(subject, "sub")
+    session = _canonical_bids_label(session, "ses")
+    selected_runs = _normalize_run_labels(selected_runs)
+    work = Path(workdir).expanduser().resolve()
+    bold = sorted(
+        (item for item in series if item.kind == "bold"),
+        key=lambda item: item.series_number,
+    )
+    unavailable = [run for run in selected_runs if int(run) > len(bold)]
+    if unavailable:
+        raise ValueError(
+            f"selected runs are not present in the {len(bold)} discovered BOLD series: "
+            + ", ".join(unavailable)
+        )
+    fmap_echoes = sorted(
+        item.echo_time
+        for item in series
+        if item.kind.startswith("magnitude") and item.echo_time
+    )
+    delta_te_ms = (
+        (fmap_echoes[-1] - fmap_echoes[0]) * 1000 if len(fmap_echoes) >= 2 else None
+    )
+    tr = _single_consistent(bold, "repetition_time")
+    echo_spacing = _single_consistent(bold, "effective_echo_spacing")
+    phase_encoding = _single_consistent(bold, "phase_encoding_direction")
+    slice_counts = {item.slice_timing_count for item in bold if item.slice_timing_count}
+    bold_file_counts = {item.file_count for item in bold if item.file_count is not None}
+    all_bold_sources_matched = bool(bold) and all(
+        item.source_dir is not None and item.file_count is not None for item in bold
+    )
+    dicom_volumes = (
+        next(iter(bold_file_counts))
+        if all_bold_sources_matched and len(bold_file_counts) == 1
+        else None
+    )
+    design_file = (
+        Path(design_path).expanduser().resolve() if design_path is not None else None
+    )
+    design_info = (
+        _inspect_design(design_file, len(bold), dicom_volumes)
+        if design_file is not None
+        else {
+            "status": "missing",
+            "shape": None,
+            "runs": None,
+            "timepoints": None,
+            "conditions": None,
+            "events_per_run": None,
+            "issues": ["design matrix is pending"],
+            "inferred_drop_last_trs": None,
+        }
+    )
+    inferred_drop = design_info["inferred_drop_last_trs"]
+
+    dcm_config = work / "dcm2bids_config.json"
+    write_dcm2bids_config(dcm_config)
+    additional_sources = []
+    if external_t1:
+        additional_sources.append(
+            {
+                "kind": "external_t1_candidate",
+                "path": str(Path(external_t1).expanduser().resolve()),
+                "selected": False,
+                "reason": "identity cannot be verified from anonymized metadata",
+            }
+        )
+
+    outputs = {
+        "workdir": str(work),
+        "bids_dir": str(work / "bids"),
+        "preproc_dir": str(work / "preproc"),
+        "glm_dir": str(work / "glm"),
+        "surface_dir": str(work / "surface"),
+        "masked_beta_dir": str(work / "masked_betas"),
+        "qc_dir": str(work / "qc"),
+        "logs_dir": str(work / "logs"),
+        "state_db": str(work / "state.sqlite"),
+    }
+    data: Dict[str, Any] = {
+        "schema_version": 1,
+        "dataset": {
+            "id": dataset_id or f"{subject}_{session}",
+            "authors": list(authors or []),
+            "input_type": "dicom",
+            "root": str(root),
+            "additional_sources": additional_sources,
+        },
+        "outputs": outputs,
+        "selection": {
+            "subjects": [subject],
+            "sessions": [session],
+            "tasks": ["visual"],
+            "runs": selected_runs,
+            "exclude": [],
+        },
+        "conversion": {
+            "enabled": True,
+            "overwrite": False,
+            "command": "/root/anaconda3/bin/dcm2bids",
+            "dcm2bids_config": str(dcm_config),
+            "series_rules": [],
+        },
+        "anatomical": {
+            "t1_selector": (
+                dict(shared_anatomy)
+                if shared_anatomy is not None
+                else {"strategy": "same_session_first_valid"}
+            ),
+            "bet_fraction": 0.5,
+            "wm_threshold": 0.5,
+            "gm_threshold": 0.4,
+        },
+        "preprocessing": {
+            "slice_timing": (
+                {
+                    "mode": "fixed_file",
+                    "path": str(Path(slice_timing_file).expanduser().resolve()),
+                }
+                if slice_timing_file is not None
+                else {"mode": "from_bids"}
+            ),
+            "dummy_scans": 0,
+            "distortion_correction": "siemens_phasediff",
+            "fieldmap_delta_te_ms": round(delta_te_ms, 6)
+            if delta_te_ms is not None
+            else None,
+            "output_voxel_size": [2.0, 2.0, 2.0],
+        },
+        "glm": {
+            "design": {
+                "provider": "external_npy" if design_file is not None else "pending",
+                "path": str(design_file) if design_file is not None else None,
+                "run_axis": 1,
+                "selected_run_indices": [int(run_id) - 1 for run_id in selected_runs],
+                "drop_inactive_conditions": False,
+            },
+            "stimdur": 3.0,
+            "drop_last_trs": inferred_drop,
+            "options": {
+                "wantlibrary": True,
+                "wantglmdenoise": True,
+                "wantfracridge": True,
+            },
+        },
+        "freesurfer": {
+            "mode": "existing",
+            "subjects_dir": "/usr/local/freesurfer/subjects",
+            "subject_mapping": (
+                {subject: freesurfer_subject} if freesurfer_subject else {}
+            ),
+        },
+        "surface": {
+            "space": "fsaverage5",
+            "smoothing_fwhm": 4.0,
+            "mask": "/usr/local/freesurfer/subjects/fsaverage5/label/{hemi}.nsdgeneral.mgz",
+        },
+        "beta_extraction": {
+            "stimuli_per_run": 105,
+            "remove_every_n": 21,
+            "start_stim_idx": 0,
+        },
+        "execution": {
+            "runner": "local",
+            "max_cpus": 4,
+            "max_memory_gb": 64,
+            "overwrite": False,
+        },
+        "overrides": [],
+        "review": {
+            "parameters": {
+                "/selection/subjects": {
+                    "source": "cli_argument",
+                    "status": "needs_confirmation",
+                },
+                "/selection/runs": {
+                    "source": "dicom_series_number_order",
+                    "status": "needs_confirmation",
+                },
+                "/conversion/dicom_series_directories": {
+                    "source": "dicom_directory_matching",
+                    "status": "auto_verified"
+                    if all_bold_sources_matched
+                    else "missing",
+                },
+                "/conversion/dicom_volume_counts": {
+                    "source": "dicom_directory_file_counts",
+                    "status": (
+                        "auto_verified"
+                        if dicom_volumes is not None
+                        else "missing"
+                        if not all_bold_sources_matched
+                        else "conflict"
+                    ),
+                    "value": sorted(bold_file_counts),
+                },
+                "/glm/design": {
+                    "source": "design_npy_inspection",
+                    "status": design_info["status"],
+                    "value": design_info,
+                },
+                "/glm/drop_last_trs": {
+                    "source": "dicom_volume_count_minus_design_rows",
+                    "status": (
+                        "auto_verified"
+                        if inferred_drop is not None and inferred_drop >= 0
+                        else "missing"
+                        if inferred_drop is None
+                        else "conflict"
+                    ),
+                    "value": inferred_drop,
+                },
+                f"/freesurfer/subject_mapping/{subject}": {
+                    "source": "cli_argument" if freesurfer_subject else "not_provided",
+                    "status": "confirmed" if freesurfer_subject else "missing",
+                },
+                "/preprocessing/repetition_time": {
+                    "source": "dicom_metadata",
+                    "status": "auto_verified" if tr else "missing",
+                    "value": tr,
+                },
+                "/preprocessing/slice_timing": {
+                    "source": (
+                        "fixed_file" if slice_timing_file is not None else "dicom_metadata"
+                    ),
+                    "status": (
+                        "needs_confirmation"
+                        if slice_timing_file is not None
+                        else "auto_verified"
+                        if len(slice_counts) == 1
+                        else "conflict"
+                    ),
+                    "value": (
+                        str(Path(slice_timing_file).expanduser().resolve())
+                        if slice_timing_file is not None
+                        else sorted(slice_counts)
+                    ),
+                },
+                "/preprocessing/effective_echo_spacing": {
+                    "source": "dicom_metadata",
+                    "status": "auto_verified" if echo_spacing else "missing",
+                    "value": echo_spacing,
+                },
+                "/preprocessing/phase_encoding_direction": {
+                    "source": "dicom_metadata",
+                    "status": "auto_verified" if phase_encoding else "missing",
+                    "value": phase_encoding,
+                },
+                "/preprocessing/fieldmap_delta_te_ms": {
+                    "source": "dicom_echo_times",
+                    "status": "auto_verified" if delta_te_ms is not None else "missing",
+                },
+                "/glm/stimdur": {
+                    "source": "repository_default",
+                    "status": "needs_confirmation",
+                },
+            },
+            "notes": [
+                f"DICOM discovery found {len(bold)} BOLD series; selected runs: {', '.join(selected_runs)}.",
+                (
+                    f"Consistent DICOM files per BOLD series: {dicom_volumes}."
+                    if dicom_volumes is not None
+                    else "BOLD source-directory counts are missing or inconsistent."
+                ),
+                (
+                    f"Design shape: {design_info['shape']}; inferred drop_last_trs: {inferred_drop}."
+                ),
+            ],
+            "candidates": additional_sources,
+        },
+    }
+    if shared_anatomy is not None:
+        data["review"]["parameters"]["/anatomical/shared_source"] = {
+            "source": "batch_anatomy_session",
+            "status": "needs_confirmation",
+            "value": dict(shared_anatomy),
+        }
+        data["review"]["notes"].append(
+            "T1 and anatomical derivatives are shared from "
+            f"{shared_anatomy['source_session']}; field-map processing remains session-specific."
+        )
+    return PipelineConfig.from_dict(data)
+
+
+def manifest_payload(
+    series: List[DicomSeries], selected_runs: List[str]
+) -> Dict[str, Any]:
+    bold = sorted(
+        (item for item in series if item.kind == "bold"),
+        key=lambda item: item.series_number,
+    )
+    return {
+        "series": [asdict(item) for item in series],
+        "run_mapping": [
+            {
+                "run": f"{index:02d}",
+                "series_number": item.series_number,
+                "series_description": item.description,
+                "selected": f"{index:02d}" in selected_runs,
+            }
+            for index, item in enumerate(bold, start=1)
+        ],
+    }

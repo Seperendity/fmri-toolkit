@@ -275,11 +275,11 @@ All field maps are placed in the `fmap/` directory.
 {
   "datatype": "func",
   "suffix": "bold",
-  "customLabels": "task-visual",
+  "custom_entities": "task-visual",
   "criteria": {
     "SeriesDescription": "TASK*"
   },
-  "sidecarChanges": {
+  "sidecar_changes": {
     "TaskName": "visual"
   }
 }
@@ -292,8 +292,8 @@ All field maps are placed in the `fmap/` directory.
 ### Important Notes
 
 - **Criteria matching:** Uses wildcard patterns (`*`) for flexible matching
-- **Custom labels:** The `customLabels` field adds BIDS entities (e.g., `task-visual`)
-- **Sidecar changes:** The `sidecarChanges` field modifies JSON metadata in the output
+- **Custom entities:** The `custom_entities` field adds BIDS entities (e.g., `task-visual`)
+- **Sidecar changes:** The `sidecar_changes` field modifies JSON metadata in the output
 - **Order matters:** Rules are evaluated in order; the first matching rule is applied
 
 To customize the configuration for your dataset, modify the criteria patterns to match your DICOM SeriesDescription or other DICOM tags.

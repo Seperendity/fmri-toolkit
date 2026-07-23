@@ -1,0 +1,1392 @@
+"""Deterministic adapters for each processing stage."""
+
+from __future__ import annotations
+
+import html
+import json
+import shutil
+import time
+import warnings
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Dict, Iterable, List, Optional, Sequence
+
+import nibabel as nib
+import numpy as np
+
+from .bids_resolver import BidsResolver
+from .bids_finalize import finalize_bids_dataset, write_events_files
+from .commands import CommandRunner
+from .config import ConfigError, PipelineConfig
+from .design import (
+    load_design_runs,
+    remove_inactive_conditions,
+    trial_keep_mask,
+    validate_design_alignment,
+)
+from .state import StateStore
+
+
+LEGACY_GLM_TR_SECONDS = 1.5
+
+
+@dataclass
+class StageContext:
+    config: PipelineConfig
+    runner: CommandRunner
+    state: StateStore
+    run_id: str
+    target_stage: str = "validate_design"
+    current_stage: Optional[str] = None
+    force_stage: Optional[str] = None
+    rebuild_stage: Optional[str] = None
+
+    @property
+    def overwrite(self) -> bool:
+        return bool(
+            self.config.data["execution"]["overwrite"]
+            or (
+                self.current_stage == "convert_bids"
+                and self.config.data["conversion"]["overwrite"]
+            )
+            or (self.force_stage is not None and self.current_stage == self.force_stage)
+            or (
+                self.rebuild_stage is not None
+                and self.current_stage == self.rebuild_stage
+            )
+        )
+
+    @property
+    def outputs(self) -> Dict[str, str]:
+        return self.config.data["outputs"]
+
+    @property
+    def subject(self) -> str:
+        return self.config.data["selection"]["subjects"][0]
+
+    @property
+    def session(self) -> str:
+        return self.config.data["selection"]["sessions"][0]
+
+    @property
+    def subject_label(self) -> str:
+        return self.subject.removeprefix("sub-")
+
+    @property
+    def session_label(self) -> str:
+        return self.session.removeprefix("ses-")
+
+    @property
+    def resolver(self) -> BidsResolver:
+        return BidsResolver(self.outputs["bids_dir"])
+
+
+def _write_json(path: Path, payload: object) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, indent=2, ensure_ascii=False)
+    return path
+
+
+def _sidecar(path: Path) -> Path:
+    name = (
+        path.name[:-7] + ".json"
+        if path.name.endswith(".nii.gz")
+        else path.with_suffix(".json").name
+    )
+    return path.with_name(name)
+
+
+def _t1_selector(ctx: StageContext) -> Dict[str, str]:
+    return ctx.config.data["anatomical"]["t1_selector"]
+
+
+def _processing_t1(ctx: StageContext) -> Path:
+    selector = _t1_selector(ctx)
+    if selector["strategy"] == "shared_session_preprocessed":
+        return Path(selector["t1_path"])
+    return ctx.resolver.one(
+        subject=ctx.subject, session=ctx.session, datatype="anat", suffix="T1w"
+    )
+
+
+def _anatomy_preproc_dir(ctx: StageContext) -> Path:
+    selector = _t1_selector(ctx)
+    if selector["strategy"] == "shared_session_preprocessed":
+        return Path(selector["preproc_dir"])
+    return (
+        Path(ctx.outputs["preproc_dir"]) / ctx.subject / ctx.session / "anat_fieldmap"
+    )
+
+
+def _session_fieldmap_dir(ctx: StageContext) -> Path:
+    return (
+        Path(ctx.outputs["preproc_dir"]) / ctx.subject / ctx.session / "anat_fieldmap"
+    )
+
+
+def _require(paths: Iterable[Path], label: str) -> List[Path]:
+    result = list(paths)
+    missing = [str(path) for path in result if not path.exists()]
+    if missing:
+        raise FileNotFoundError(f"{label} missing artifacts: {', '.join(missing)}")
+    return result
+
+
+def discover(ctx: StageContext) -> List[Path]:
+    return _require([ctx.config.session_workdir / "run_manifest.json"], "discover")
+
+
+def generate_config(ctx: StageContext) -> List[Path]:
+    if ctx.config.source is None:
+        raise ConfigError("run requires a pipeline config loaded from a file")
+    _require([ctx.config.source], "generate_config")
+    marker = Path(ctx.outputs["qc_dir"]) / "config_available.json"
+    return [_write_json(marker, {"valid": True, "config": str(ctx.config.source)})]
+
+
+def validate_config(ctx: StageContext) -> List[Path]:
+    ctx.config.validate_schema()
+    ctx.config.assert_runnable(ctx.target_stage)
+    path = Path(ctx.outputs["qc_dir"]) / "config_validation.json"
+    return [_write_json(path, {"valid": True, "unresolved_parameters": []})]
+
+
+def _finalize_bids(ctx: StageContext, outputs: Iterable[Path]) -> List[Path]:
+    report = finalize_bids_dataset(ctx.config)
+    report_path = Path(ctx.outputs["qc_dir"]) / "bids_finalize.json"
+    _write_json(report_path, report)
+    artifacts = [
+        *outputs,
+        *(Path(path) for path in report["events_written"]),
+        *(Path(path) for path in report["json_artifacts"]),
+        Path(report["readme"]),
+        Path(report["bidsignore"]),
+        report_path,
+    ]
+    return sorted(set(artifacts), key=str)
+
+
+def convert_bids(ctx: StageContext) -> List[Path]:
+    conversion = ctx.config.data["conversion"]
+    bids_dir = Path(ctx.outputs["bids_dir"])
+    subject_dir = bids_dir / f"sub-{ctx.subject_label}" / f"ses-{ctx.session_label}"
+    existing = list(subject_dir.rglob("*.nii.gz")) if subject_dir.exists() else []
+    if existing and not ctx.overwrite:
+        return _finalize_bids(ctx, existing)
+    command = [
+        conversion["command"],
+        "-d",
+        ctx.config.data["dataset"]["root"],
+        "-p",
+        ctx.subject_label,
+        "-s",
+        ctx.session_label,
+        "-c",
+        conversion["dcm2bids_config"],
+        "-o",
+        str(bids_dir),
+    ]
+    if ctx.overwrite:
+        command.extend(["--force_dcm2bids", "--clobber"])
+    ctx.runner.run(command)
+    outputs = sorted(subject_dir.rglob("*.nii.gz"))
+    if not outputs:
+        raise RuntimeError("dcm2bids completed without producing NIfTI files")
+    return _finalize_bids(ctx, outputs)
+
+
+def bids_validate(ctx: StageContext) -> List[Path]:
+    resolver = ctx.resolver
+    issues: List[str] = []
+    t1 = resolver.query(
+        subject=ctx.subject, session=ctx.session, datatype="anat", suffix="T1w",
+    )
+    shared_t1 = _t1_selector(ctx)["strategy"] == "shared_session_preprocessed"
+    if not shared_t1 and len(t1) != 1:
+        issues.append(f"expected one T1w, found {len(t1)}")
+    if shared_t1 and len(t1) > 1:
+        issues.append(f"expected at most one unused session T1w, found {len(t1)}")
+    for run in ctx.config.data["selection"]["runs"]:
+        bold = resolver.query(
+            subject=ctx.subject,
+            session=ctx.session,
+            datatype="func",
+            suffix="bold",
+            task=ctx.config.data["selection"]["tasks"][0],
+            run=run,
+        )
+        if len(bold) != 1:
+            issues.append(f"run-{run}: expected one BOLD file, found {len(bold)}")
+        elif not _sidecar(bold[0]).exists():
+            issues.append(f"run-{run}: missing BOLD JSON sidecar")
+    for suffix in ("magnitude1", "magnitude2", "phasediff"):
+        matches = resolver.query(
+            subject=ctx.subject, session=ctx.session, datatype="fmap", suffix=suffix,
+        )
+        if len(matches) != 1:
+            issues.append(f"expected one {suffix}, found {len(matches)}")
+    report_path = Path(ctx.outputs["qc_dir"]) / "bids_validation.json"
+    if issues:
+        _write_json(
+            report_path, {"validator": "internal", "valid": False, "issues": issues},
+        )
+        raise ValueError("BIDS validation failed: " + "; ".join(issues))
+
+    bids_dir = Path(ctx.outputs["bids_dir"])
+    validator = shutil.which("bids-validator")
+    installed_version = ""
+    if validator:
+        version_result = ctx.runner.run([validator, "--version"], check=False)
+        installed_version = (version_result.stdout or version_result.stderr).strip()
+    if validator and "1.15.0" in installed_version:
+        command = [validator, str(bids_dir), "--json"]
+        validator_name = "bids-validator@1.15.0"
+    else:
+        npx = shutil.which("npx")
+        if not npx:
+            detail = (
+                f"; installed version was {installed_version!r}" if validator else ""
+            )
+            raise ConfigError(
+                "BIDS Validator 1.15.0 is unavailable (matching binary or npx required)"
+                + detail
+            )
+        command = [npx, "--yes", "bids-validator@1.15.0", str(bids_dir), "--json"]
+        validator_name = "bids-validator@1.15.0"
+    result = ctx.runner.run(command, check=False)
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise ValueError("official BIDS Validator did not return JSON") from error
+    errors = payload.get("issues", {}).get("errors", [])
+    warnings = payload.get("issues", {}).get("warnings", [])
+    report = {
+        "validator": validator_name,
+        "valid": result.returncode == 0 and not errors,
+        "returncode": result.returncode,
+        "errors": errors,
+        "warnings": warnings,
+        "summary": payload.get("summary", {}),
+        "internal_issues": [],
+    }
+    _write_json(report_path, report)
+    if not report["valid"]:
+        raise ValueError(f"official BIDS validation failed with {len(errors)} errors")
+    return [report_path]
+
+
+def dicom_bids_audit(ctx: StageContext) -> List[Path]:
+    manifest_path = ctx.config.session_workdir / "run_manifest.json"
+    with manifest_path.open("r", encoding="utf-8") as handle:
+        manifest = json.load(handle)
+    series = manifest.get("series", [])
+    run_mapping = manifest.get("run_mapping", [])
+    bold_series = [item for item in series if item.get("kind") == "bold"]
+    by_series = {item["series_number"]: item for item in bold_series}
+    rows = []
+    issues: List[str] = []
+    metadata_signatures = []
+    mapped_runs = [item.get("run") for item in run_mapping]
+    mapped_series = [item.get("series_number") for item in run_mapping]
+    manifest_selected_runs = [
+        item.get("run") for item in run_mapping if item.get("selected") is True
+    ]
+    configured_runs = ctx.config.data["selection"]["runs"]
+    if manifest_selected_runs != configured_runs:
+        issues.append(
+            f"run_manifest selected runs {manifest_selected_runs} do not match "
+            f"configuration {configured_runs}"
+        )
+    bold_series_numbers = [item.get("series_number") for item in bold_series]
+    if len(set(mapped_runs)) != len(mapped_runs):
+        issues.append("run_manifest has duplicate run labels")
+    if len(set(mapped_series)) != len(mapped_series):
+        issues.append("run_manifest maps multiple runs to one DICOM series")
+    if len(set(bold_series_numbers)) != len(bold_series_numbers):
+        issues.append("run_manifest has duplicate BOLD series numbers")
+    if len(run_mapping) != len(bold_series):
+        issues.append(
+            f"run_manifest maps {len(run_mapping)} runs but discovered "
+            f"{len(bold_series)} BOLD series"
+        )
+    for mapping in run_mapping:
+        run = mapping.get("run")
+        series_number = mapping.get("series_number")
+        source = by_series.get(series_number)
+        if source is None:
+            issues.append(
+                f"run-{run}: BOLD series {series_number} missing from manifest"
+            )
+            continue
+        try:
+            bold = ctx.resolver.one(
+                subject=ctx.subject,
+                session=ctx.session,
+                datatype="func",
+                suffix="bold",
+                task=ctx.config.data["selection"]["tasks"][0],
+                run=run,
+            )
+        except FileNotFoundError as error:
+            issues.append(f"run-{run}: {error}")
+            continue
+        try:
+            image_shape = nib.load(str(bold)).shape
+            volumes = int(image_shape[3]) if len(image_shape) == 4 else None
+            metadata = json.loads(_sidecar(bold).read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, ValueError) as error:
+            issues.append(f"run-{run}: unreadable BIDS image or sidecar: {error}")
+            continue
+        source_count = source.get("file_count")
+        checks = {
+            "volume_count": source_count is not None and source_count == volumes,
+            "series_number": metadata.get("SeriesNumber") == series_number,
+            "series_description": metadata.get("SeriesDescription")
+            == source.get("description"),
+            "protocol": metadata.get("ProtocolName") == source.get("protocol"),
+            "repetition_time": metadata.get("RepetitionTime")
+            == source.get("repetition_time"),
+            "effective_echo_spacing": metadata.get("EffectiveEchoSpacing")
+            == source.get("effective_echo_spacing"),
+            "phase_encoding_direction": metadata.get("PhaseEncodingDirection")
+            == source.get("phase_encoding_direction"),
+            "slice_timing_count": len(metadata.get("SliceTiming", []))
+            == source.get("slice_timing_count"),
+        }
+        failed = [name for name, passed in checks.items() if not passed]
+        if failed:
+            issues.append(f"run-{run}: failed checks: {', '.join(failed)}")
+        metadata_signatures.append(
+            (
+                run,
+                metadata.get("RepetitionTime"),
+                len(metadata.get("SliceTiming", [])),
+                metadata.get("EffectiveEchoSpacing"),
+                metadata.get("PhaseEncodingDirection"),
+            )
+        )
+        rows.append(
+            {
+                "run": run,
+                "series_number": series_number,
+                "series_description": source.get("description"),
+                "dicom_files": source_count,
+                "nifti_volumes": volumes,
+                "checks": checks,
+                "matches": all(checks.values()),
+            }
+        )
+    if metadata_signatures:
+        baseline = metadata_signatures[0][1:]
+        inconsistent = [
+            run for run, *values in metadata_signatures[1:] if tuple(values) != baseline
+        ]
+        if inconsistent:
+            issues.append(
+                "inconsistent BOLD TR/SliceTiming count/EffectiveEchoSpacing/"
+                f"PhaseEncodingDirection in runs: {', '.join(inconsistent)}"
+            )
+    valid = bool(rows) and not issues and len(rows) == len(run_mapping)
+    path = Path(ctx.outputs["qc_dir"]) / "dicom_bids_audit.json"
+    _write_json(path, {"valid": valid, "issues": issues, "runs": rows})
+    if not valid:
+        raise ValueError("DICOM/BIDS ordering audit failed: " + "; ".join(issues))
+    return [path]
+
+
+def anat_fieldmap(ctx: StageContext) -> List[Path]:
+    resolver = ctx.resolver
+    t1 = _processing_t1(ctx)
+    magnitude = resolver.one(
+        subject=ctx.subject, session=ctx.session, datatype="fmap", suffix="magnitude1"
+    )
+    phasediff = resolver.one(
+        subject=ctx.subject, session=ctx.session, datatype="fmap", suffix="phasediff"
+    )
+    output = _session_fieldmap_dir(ctx)
+    output.mkdir(parents=True, exist_ok=True)
+    anatomy_output = _anatomy_preproc_dir(ctx)
+    anat_brain = anatomy_output / "T1_brain.nii.gz"
+    fast_prefix = anatomy_output / "T1_brain"
+    wmseg = anatomy_output / "T1_wmseg.nii.gz"
+    gmseg = anatomy_output / "T1_gm_mask.nii.gz"
+    fmap_brain1 = output / "fmap_mag_brain1.nii.gz"
+    fmap_brain = output / "fmap_mag_brain.nii.gz"
+    fmap_rads = output / "fmap_rads.nii.gz"
+    anatomy_expected = [
+        anat_brain,
+        anatomy_output / "T1_brain_mixeltype.nii.gz",
+        anatomy_output / "T1_brain_pve_0.nii.gz",
+        anatomy_output / "T1_brain_pve_1.nii.gz",
+        anatomy_output / "T1_brain_pve_2.nii.gz",
+        anatomy_output / "T1_brain_pveseg.nii.gz",
+        anatomy_output / "T1_brain_restore.nii.gz",
+        anatomy_output / "T1_brain_seg.nii.gz",
+        wmseg,
+        gmseg,
+    ]
+    expected = [*anatomy_expected, fmap_brain1, fmap_brain, fmap_rads]
+    shared = _t1_selector(ctx)["strategy"] == "shared_session_preprocessed"
+    if shared:
+        _require([t1, *anatomy_expected], "shared anatomy")
+    if all(path.exists() for path in expected) and not ctx.overwrite:
+        return expected
+    anatomical = ctx.config.data["anatomical"]
+    if not shared:
+        ctx.runner.run(
+            ["bet2", str(t1), str(anat_brain), "-f", str(anatomical["bet_fraction"]),]
+        )
+        ctx.runner.run(
+            [
+                "fast",
+                "-B",
+                "-I",
+                "10",
+                "-l",
+                "10",
+                "-o",
+                str(fast_prefix),
+                str(anat_brain),
+            ]
+        )
+        ctx.runner.run(
+            [
+                "fslmaths",
+                str(anatomy_output / "T1_brain_pve_2.nii.gz"),
+                "-thr",
+                str(anatomical["wm_threshold"]),
+                "-bin",
+                str(wmseg),
+            ]
+        )
+        ctx.runner.run(
+            [
+                "fslmaths",
+                str(anatomy_output / "T1_brain_pve_1.nii.gz"),
+                "-thr",
+                str(anatomical["gm_threshold"]),
+                "-bin",
+                str(gmseg),
+            ]
+        )
+    ctx.runner.run(
+        [
+            "bet2",
+            str(magnitude),
+            str(fmap_brain1),
+            "-f",
+            str(anatomical["bet_fraction"]),
+        ]
+    )
+    ctx.runner.run(["fslmaths", str(fmap_brain1), "-ero", str(fmap_brain)])
+    delta_te = ctx.config.data["preprocessing"]["fieldmap_delta_te_ms"]
+    ctx.runner.run(
+        [
+            "fsl_prepare_fieldmap",
+            "SIEMENS",
+            str(phasediff),
+            str(fmap_brain),
+            str(fmap_rads),
+            str(delta_te),
+        ]
+    )
+    return _require(expected, "anat_fieldmap")
+
+
+def freesurfer_prepare(ctx: StageContext) -> List[Path]:
+    config = ctx.config.data["freesurfer"]
+    recon_name = config["subject_mapping"].get(ctx.subject)
+    if not recon_name:
+        raise ConfigError(f"no FreeSurfer mapping for {ctx.subject}")
+    subject_dir = Path(config["subjects_dir"]) / recon_name
+    t1 = _processing_t1(ctx)
+    if config["mode"] == "recon_all":
+        ctx.runner.run(["recon-all", "-s", recon_name, "-i", str(t1), "-all"])
+    elif config["mode"] == "disabled":
+        raise ConfigError("FreeSurfer is disabled but surface processing is requested")
+    required = [
+        subject_dir / "mri" / "brainmask.mgz",
+        subject_dir / "surf" / "lh.white",
+        subject_dir / "surf" / "rh.white",
+    ]
+    _require(required, "freesurfer_prepare")
+    marker = Path(ctx.outputs["qc_dir"]) / "freesurfer_prepare.json"
+    _write_json(
+        marker,
+        {
+            "mode": config["mode"],
+            "subject": recon_name,
+            "subjects_dir": config["subjects_dir"],
+            "valid": True,
+        },
+    )
+    return [marker, *required]
+
+
+def _selected_bold(ctx: StageContext) -> List[Path]:
+    task = ctx.config.data["selection"]["tasks"][0]
+    return [
+        ctx.resolver.one(
+            subject=ctx.subject,
+            session=ctx.session,
+            datatype="func",
+            suffix="bold",
+            task=task,
+            run=run,
+        )
+        for run in ctx.config.data["selection"]["runs"]
+    ]
+
+
+def preprocess_func(ctx: StageContext) -> List[Path]:
+    anat_dir = _anatomy_preproc_dir(ctx)
+    fieldmap_dir = _session_fieldmap_dir(ctx)
+    t1 = _processing_t1(ctx)
+    anatomical_brain = anat_dir / "T1_brain.nii.gz"
+    wmseg = anat_dir / "T1_wmseg.nii.gz"
+    fmap_brain = fieldmap_dir / "fmap_mag_brain.nii.gz"
+    fmap_rads = fieldmap_dir / "fmap_rads.nii.gz"
+    magnitude = ctx.resolver.one(
+        subject=ctx.subject, session=ctx.session, datatype="fmap", suffix="magnitude1"
+    )
+    _require([anatomical_brain, wmseg, fmap_brain, fmap_rads], "preprocess_func inputs")
+
+    preproc_root = Path(ctx.outputs["preproc_dir"]) / ctx.subject / ctx.session
+    reg_dir = Path(ctx.outputs["preproc_dir"]) / ctx.subject / "reg_output"
+    reg_dir.mkdir(parents=True, exist_ok=True)
+    register = reg_dir / "register.dof6.dat"
+    init_register = reg_dir / "init.register.dof6.dat"
+    register_downsampled = reg_dir / "register.downsampledfunc.dof6.dat"
+    init_register_downsampled = reg_dir / "init.register.downsampledfunc.dof6.dat"
+    register_mincost = reg_dir / "register.dof6.dat.mincost"
+    register_param = reg_dir / "register.dof6.dat.param"
+    register_downsampled_mincost = reg_dir / "register.downsampledfunc.dof6.dat.mincost"
+    register_downsampled_param = reg_dir / "register.downsampledfunc.dof6.dat.param"
+    registration_outputs = [
+        register,
+        init_register,
+        register_mincost,
+        register_param,
+        register_downsampled,
+        init_register_downsampled,
+        register_downsampled_mincost,
+        register_downsampled_param,
+    ]
+    selected_runs = ctx.config.data["selection"]["runs"]
+    registration_driver_selected = ctx.session == "ses-01" and "01" in selected_runs
+    if not registration_driver_selected:
+        _require(
+            registration_outputs,
+            "subject-level registration generated by ses-01/run-01",
+        )
+    recon_name = ctx.config.data["freesurfer"]["subject_mapping"][ctx.subject]
+    voxel_size = [
+        str(item) for item in ctx.config.data["preprocessing"]["output_voxel_size"]
+    ]
+    outputs: List[Path] = []
+
+    for run, bold in zip(ctx.config.data["selection"]["runs"], _selected_bold(ctx)):
+        run_dir = preproc_root / f"run-{run}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        downsampled = run_dir / "f_downsampled.nii.gz"
+        with _sidecar(bold).open("r", encoding="utf-8") as handle:
+            metadata = json.load(handle)
+        tr = float(metadata["RepetitionTime"])
+        timings = metadata.get("SliceTiming")
+        if not timings:
+            raise ValueError(f"SliceTiming is absent from {_sidecar(bold)}")
+        timing_path = run_dir / "slice_timing_fraction.txt"
+        slice_timing = ctx.config.data["preprocessing"]["slice_timing"]
+        if slice_timing["mode"] == "from_bids":
+            timing_path.write_text(
+                "\n".join(f"{float(value) / tr:.18e}" for value in timings) + "\n",
+                encoding="utf-8",
+            )
+        else:
+            source = Path(slice_timing["path"]).expanduser().resolve()
+            try:
+                fractions = [
+                    float(line.strip())
+                    for line in source.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+            except ValueError as error:
+                raise ValueError(
+                    f"fixed slice timing contains a non-numeric value: {source}"
+                ) from error
+            if len(fractions) != len(timings):
+                raise ValueError(
+                    f"fixed slice timing has {len(fractions)} entries but "
+                    f"BIDS metadata has {len(timings)} slices: {source}"
+                )
+            if not np.isfinite(fractions).all() or any(
+                value < 0 or value >= 1 for value in fractions
+            ):
+                raise ValueError(
+                    f"fixed slice timing fractions must be finite in [0, 1): {source}"
+                )
+            if source != timing_path.resolve():
+                shutil.copyfile(source, timing_path)
+        stc = run_dir / "f_skip_stc.nii.gz"
+        mc = run_dir / "f_skip_stc_mc.nii.gz"
+        mean = run_dir / "f_skip_stc_mc.nii.gz_mean_reg.nii.gz"
+        warped = run_dir / "f_skip_stc_mc_fm.nii.gz"
+        warp = run_dir / "f_skip_stc_mc_fm_warp.nii.gz"
+        one_volume = run_dir / "f_skip_stc_mc_fm_1vol.nii.gz"
+        run_outputs = [
+            run_dir / "f_skip_stc_mc.nii.gz.par",
+            mean,
+            warp,
+            warped,
+            one_volume,
+            downsampled,
+        ]
+        if all(path.exists() for path in run_outputs) and not ctx.overwrite:
+            outputs.extend(run_outputs)
+            continue
+        ctx.runner.run(
+            [
+                "slicetimer",
+                "-i",
+                str(bold),
+                "-o",
+                str(stc),
+                "-r",
+                str(tr),
+                f"--tcustom={timing_path}",
+            ]
+        )
+        ctx.runner.run(
+            [
+                "mcflirt",
+                "-in",
+                str(stc),
+                "-out",
+                str(mc),
+                "-cost",
+                "normmi",
+                "-meanvol",
+                "-plots",
+            ]
+        )
+        echo_spacing = float(metadata["EffectiveEchoSpacing"])
+        phase = metadata.get("PhaseEncodingDirection")
+        pedir = "-y" if phase == "j-" else "y" if phase == "j" else None
+        if pedir is None:
+            raise ValueError(
+                f"unsupported phase encoding direction for epi_reg: {phase}"
+            )
+        epi_prefix = run_dir / "f_skip_stc_mc_fm"
+        ctx.runner.run(
+            [
+                "epi_reg",
+                f"--echospacing={echo_spacing}",
+                f"--wmseg={wmseg}",
+                f"--fmap={fmap_rads}",
+                f"--fmapmag={magnitude}",
+                f"--fmapmagbrain={fmap_brain}",
+                f"--pedir={pedir}",
+                f"--epi={mean}",
+                f"--t1={t1}",
+                f"--t1brain={anatomical_brain}",
+                f"--out={epi_prefix}",
+            ]
+        )
+        _require([warp, one_volume], "epi_reg")
+        ctx.runner.run(
+            [
+                "applywarp",
+                "-i",
+                str(mc),
+                "-r",
+                str(t1),
+                "-w",
+                str(warp),
+                "--interp=spline",
+                "-o",
+                str(warped),
+            ]
+        )
+        ctx.runner.run(
+            ["mri_convert", "--voxsize", *voxel_size, str(warped), str(downsampled)]
+        )
+        registration_driver = ctx.session == "ses-01" and run == "01"
+        if registration_driver and (
+            not register.exists() or not init_register.exists() or ctx.overwrite
+        ):
+            ctx.runner.run(
+                [
+                    "bbregister",
+                    "--s",
+                    recon_name,
+                    "--init-fsl",
+                    "--6",
+                    "--bold",
+                    "--mov",
+                    str(one_volume),
+                    "--reg",
+                    str(register),
+                    "--init-reg-out",
+                    str(init_register),
+                    "--frame",
+                    "0",
+                ]
+            )
+        if registration_driver and (
+            not register_downsampled.exists()
+            or not init_register_downsampled.exists()
+            or ctx.overwrite
+        ):
+            ctx.runner.run(
+                [
+                    "bbregister",
+                    "--s",
+                    recon_name,
+                    "--init-fsl",
+                    "--6",
+                    "--bold",
+                    "--mov",
+                    str(downsampled),
+                    "--reg",
+                    str(register_downsampled),
+                    "--init-reg-out",
+                    str(init_register_downsampled),
+                    "--frame",
+                    "0",
+                ]
+            )
+        outputs.extend(run_outputs)
+    return _require(outputs + registration_outputs, "preprocess_func",)
+
+
+def validate_design(ctx: StageContext) -> List[Path]:
+    event_paths = [Path(path) for path in write_events_files(ctx.config)]
+    design = ctx.config.data["glm"]["design"]
+    design_runs, summary = load_design_runs(
+        design["path"], design["selected_run_indices"]
+    )
+    functional = [
+        Path(ctx.outputs["preproc_dir"])
+        / ctx.subject
+        / ctx.session
+        / f"run-{run}"
+        / "f_downsampled.nii.gz"
+        for run in ctx.config.data["selection"]["runs"]
+    ]
+    report = validate_design_alignment(
+        design_runs,
+        functional,
+        int(ctx.config.data["glm"]["drop_last_trs"]),
+        run_labels=ctx.config.data["selection"]["runs"],
+    )
+    path = Path(ctx.outputs["qc_dir"]) / "design_validation.json"
+    return [
+        *event_paths,
+        _write_json(path, {"valid": True, "summary": summary.__dict__, "runs": report}),
+    ]
+
+
+def _glm_functional_paths(ctx: StageContext) -> List[Path]:
+    return [
+        Path(ctx.outputs["preproc_dir"])
+        / ctx.subject
+        / ctx.session
+        / f"run-{run}"
+        / "f_downsampled.nii.gz"
+        for run in ctx.config.data["selection"]["runs"]
+    ]
+
+
+def _validate_glm_inputs(
+    ctx: StageContext,
+    design_runs: Sequence[np.ndarray],
+    functional: Sequence[Path],
+) -> tuple[float, Path]:
+    runs = ctx.config.data["selection"]["runs"]
+    bold_paths = _selected_bold(ctx)
+    issues: List[str] = []
+    rows = []
+    reference_shape = None
+    reference_affine = None
+    trs: List[float] = []
+    estimated_bytes = 0
+    drop = int(ctx.config.data["glm"]["drop_last_trs"])
+
+    for run, design, functional_path, bold_path in zip(
+        runs, design_runs, functional, bold_paths
+    ):
+        try:
+            image = nib.load(str(functional_path))
+        except (FileNotFoundError, OSError) as error:
+            issues.append(f"run-{run}: unreadable functional image: {error}")
+            continue
+        if len(image.shape) != 4:
+            issues.append(f"run-{run}: functional image is not 4D: {image.shape}")
+            continue
+        spatial_shape = tuple(int(value) for value in image.shape[:3])
+        if reference_shape is None:
+            reference_shape = spatial_shape
+            reference_affine = image.affine
+        else:
+            if spatial_shape != reference_shape:
+                issues.append(
+                    f"run-{run}: spatial shape {spatial_shape} != {reference_shape}"
+                )
+            if not np.allclose(image.affine, reference_affine, rtol=1e-5, atol=1e-5):
+                issues.append(f"run-{run}: affine differs from the first selected run")
+        retained = int(image.shape[3]) - drop
+        estimated_bytes += int(np.prod(spatial_shape)) * retained * np.dtype(
+            np.float32
+        ).itemsize
+        try:
+            metadata = json.loads(_sidecar(bold_path).read_text(encoding="utf-8"))
+            tr = float(metadata["RepetitionTime"])
+            if not np.isfinite(tr) or tr <= 0:
+                raise ValueError(f"invalid RepetitionTime {tr!r}")
+            trs.append(tr)
+        except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as error:
+            issues.append(f"run-{run}: invalid BOLD RepetitionTime: {error}")
+            tr = None
+        rows.append(
+            {
+                "run": run,
+                "functional_path": str(functional_path),
+                "bold_sidecar": str(_sidecar(bold_path)),
+                "shape": list(image.shape),
+                "dtype": str(image.get_data_dtype()),
+                "retained_timepoints": retained,
+                "design_shape": list(design.shape),
+                "repetition_time": tr,
+            }
+        )
+
+    if trs and any(not np.isclose(value, trs[0]) for value in trs[1:]):
+        issues.append(f"selected runs have inconsistent RepetitionTime values: {trs}")
+    if trs and not np.isclose(trs[0], LEGACY_GLM_TR_SECONDS):
+        issues.append(
+            f"RepetitionTime {trs[0]} does not match legacy GLM value "
+            f"{LEGACY_GLM_TR_SECONDS}"
+        )
+    report = {
+        "valid": not issues and len(rows) == len(runs),
+        "subject": ctx.subject,
+        "session": ctx.session,
+        "runs": rows,
+        "drop_last_trs": drop,
+        "estimated_float32_input_gb": estimated_bytes / (1024**3),
+        "configured_max_memory_gb": ctx.config.data["execution"]["max_memory_gb"],
+        "issues": issues,
+    }
+    report_path = _write_json(
+        Path(ctx.outputs["qc_dir"]) / "glm_input_validation.json", report
+    )
+    if not report["valid"]:
+        raise ValueError("GLM input validation failed: " + "; ".join(issues))
+    return trs[0], report_path
+
+
+def glmsingle(ctx: StageContext) -> List[Path]:
+    from glmsingle.glmsingle import GLM_single
+
+    config = ctx.config.data["glm"]
+    design_config = config["design"]
+    design_runs, _ = load_design_runs(
+        design_config["path"], design_config["selected_run_indices"]
+    )
+    condition_indices = np.arange(design_runs[0].shape[1])
+    if design_config.get("drop_inactive_conditions", False):
+        design_runs, condition_indices = remove_inactive_conditions(design_runs)
+    functional = _glm_functional_paths(ctx)
+    validate_design_alignment(
+        design_runs,
+        functional,
+        int(config["drop_last_trs"]),
+        run_labels=ctx.config.data["selection"]["runs"],
+    )
+    tr, input_report = _validate_glm_inputs(ctx, design_runs, functional)
+
+    output = Path(ctx.outputs["glm_dir"]) / ctx.subject / ctx.session
+    figures = output / "figures"
+    output.mkdir(parents=True, exist_ok=True)
+    figures.mkdir(parents=True, exist_ok=True)
+    typed = output / "TYPED_FITHRF_GLMDENOISE_RR.npy"
+    condition_path = output / "condition_indices.npy"
+    execution_report = Path(ctx.outputs["qc_dir"]) / "glm_execution.json"
+    completed = [typed, condition_path, input_report, execution_report]
+    options = {
+        "wantlibrary": int(bool(config["options"]["wantlibrary"])),
+        "wantglmdenoise": int(bool(config["options"]["wantglmdenoise"])),
+        "wantfracridge": int(bool(config["options"]["wantfracridge"])),
+        "wantfileoutputs": [0, 1, 0, 1],
+        "wantmemoryoutputs": [0, 0, 0, 1],
+    }
+    trial_counts = [int(np.count_nonzero(design)) for design in design_runs]
+    condition_trial_counts = np.sum(
+        np.stack([np.count_nonzero(design, axis=0) for design in design_runs]), axis=0
+    )
+
+    def validate_typed_output() -> List[int]:
+        try:
+            payload = np.load(typed, allow_pickle=True).item()
+        except (OSError, ValueError) as error:
+            raise ValueError(f"unreadable GLMsingle Type-D output: {typed}") from error
+        if not isinstance(payload, dict) or "betasmd" not in payload:
+            raise ValueError(f"betasmd missing from GLMsingle Type-D output: {typed}")
+        betas = np.asarray(payload["betasmd"])
+        expected = (*nib.load(str(functional[0])).shape[:3], sum(trial_counts))
+        if betas.shape != expected:
+            raise ValueError(
+                f"GLMsingle beta shape {betas.shape} does not match expected {expected}"
+            )
+        meanvol = np.asarray(payload.get("meanvol"))
+        if meanvol.shape != betas.shape[:-1]:
+            raise ValueError(
+                f"GLMsingle meanvol shape {meanvol.shape} does not match beta space "
+                f"{betas.shape[:-1]}"
+            )
+        nonfinite_voxels = ~np.isfinite(betas).all(axis=-1)
+        nonfinite_signal_voxels = nonfinite_voxels & (meanvol != 0)
+        if nonfinite_signal_voxels.any():
+            raise ValueError(
+                "GLMsingle Type-D betas contain NaN or Inf in nonzero-signal voxels"
+            )
+        return {
+            "shape": list(betas.shape),
+            "nonfinite_background_voxels": int(nonfinite_voxels.sum()),
+            "finite_signal_voxels": int((~nonfinite_voxels).sum()),
+        }
+
+    def write_execution_report(
+        *, duration_seconds: Optional[float], recovered: bool, warning_rows: List[dict]
+    ) -> None:
+        beta_validation = validate_typed_output()
+        _write_json(
+            execution_report,
+            {
+                "valid": True,
+                "subject": ctx.subject,
+                "session": ctx.session,
+                "runs": ctx.config.data["selection"]["runs"],
+                "repetition_time": tr,
+                "stimulus_duration": float(config["stimdur"]),
+                "retained_condition_columns": int(condition_indices.size),
+                "trials": int(sum(trial_counts)),
+                "trials_per_run": trial_counts,
+                "condition_columns_repeated_across_trials": int(
+                    np.count_nonzero(condition_trial_counts > 1)
+                ),
+                "options": options,
+                "duration_seconds": duration_seconds,
+                "recovered_existing_output": recovered,
+                "warnings": warning_rows,
+                "beta_shape": beta_validation["shape"],
+                "nonfinite_background_voxels": beta_validation[
+                    "nonfinite_background_voxels"
+                ],
+                "finite_signal_voxels": beta_validation["finite_signal_voxels"],
+                "output": str(typed),
+                "output_size_bytes": typed.stat().st_size,
+            },
+        )
+
+    if all(path.exists() for path in completed) and not ctx.overwrite:
+        return completed
+
+    data_runs = []
+    drop = int(config["drop_last_trs"])
+    for run, path in zip(ctx.config.data["selection"]["runs"], functional):
+        data = nib.load(str(path)).get_fdata()
+        data = data[..., :-drop] if drop else data
+        if not np.isfinite(data).all():
+            raise ValueError(f"run-{run}: functional data contains NaN or Inf")
+        data_runs.append(data)
+
+    started = time.monotonic()
+    model = GLM_single(options)
+    with warnings.catch_warnings(record=True) as captured:
+        warnings.simplefilter("always")
+        model.fit(
+            design_runs,
+            data_runs,
+            float(config["stimdur"]),
+            tr,
+            outputdir=str(output),
+            figuredir=str(figures),
+        )
+    np.save(condition_path, condition_indices)
+    _require([typed, condition_path], "glmsingle")
+    write_execution_report(
+        duration_seconds=time.monotonic() - started,
+        recovered=False,
+        warning_rows=[
+            {"category": item.category.__name__, "message": str(item.message)}
+            for item in captured
+        ],
+    )
+    return completed
+
+
+def volume_to_surface(ctx: StageContext) -> List[Path]:
+    glm_file = (
+        Path(ctx.outputs["glm_dir"])
+        / ctx.subject
+        / ctx.session
+        / "TYPED_FITHRF_GLMDENOISE_RR.npy"
+    )
+    payload = np.load(glm_file, allow_pickle=True).item()
+    if "betasmd" not in payload:
+        raise KeyError(f"betasmd missing from {glm_file}")
+    reference = (
+        Path(ctx.outputs["preproc_dir"])
+        / ctx.subject
+        / ctx.session
+        / f"run-{ctx.config.data['selection']['runs'][0]}"
+        / "f_downsampled.nii.gz"
+    )
+    reference_image = nib.load(str(reference))
+    betas = np.asarray(payload["betasmd"])
+    nonfinite_beta_voxels = int((~np.isfinite(betas).all(axis=-1)).sum())
+    # Preserve glm_beta/v2fs.py's relative layout. The configured surface_dir
+    # replaces only the old results root.
+    glm_name = "betas_fithrf_GLMdenoise_RR"
+    session_label = ctx.session_label
+    subject_output = Path(ctx.outputs["surface_dir"]) / ctx.subject
+    beta_output = subject_output / "beta" / glm_name
+    native_output = subject_output / "nativesurface" / glm_name
+    standard_output = (
+        subject_output / ctx.config.data["surface"]["space"] / glm_name
+    )
+    for directory in (beta_output, native_output, standard_output):
+        directory.mkdir(parents=True, exist_ok=True)
+    beta_volume = beta_output / f"beta{session_label}.nii.gz"
+    if not beta_volume.exists() or ctx.overwrite:
+        nib.save(
+            nib.Nifti1Image(betas, reference_image.affine),
+            str(beta_volume),
+        )
+    preproc_subject = Path(ctx.outputs["preproc_dir"]) / ctx.subject
+    registration_dir = preproc_subject / "reg_output"
+    register = registration_dir / "register.downsampledfunc.dof6.dat"
+    native_register = registration_dir / "register.dof6.dat"
+    one_volume = (
+        preproc_subject
+        / ctx.session
+        / "run-01"
+        / "f_skip_stc_mc_fm_1vol.nii.gz"
+    )
+    _require(
+        [glm_file, reference, register, native_register, one_volume],
+        "volume_to_surface inputs",
+    )
+    recon_name = ctx.config.data["freesurfer"]["subject_mapping"][ctx.subject]
+    space = ctx.config.data["surface"]["space"]
+    space_suffix = "fs5" if space == "fsaverage5" else "fs"
+    fwhm = str(ctx.config.data["surface"]["smoothing_fwhm"])
+
+    roi_output = preproc_subject / "ROIs"
+    roi_output.mkdir(parents=True, exist_ok=True)
+    brain_masks: List[Path] = []
+    for hemi in ("lh", "rh"):
+        brain_mask = roi_output / f"brain_mask.self.{hemi}.nii.gz"
+        if ctx.overwrite or not brain_mask.exists():
+            ctx.runner.run(
+                [
+                    "mri_vol2surf",
+                    "--mov",
+                    str(one_volume),
+                    "--reg",
+                    str(native_register),
+                    "--trgsubject",
+                    recon_name,
+                    "--interp",
+                    "nearest",
+                    "--projfrac",
+                    "0.5",
+                    "--hemi",
+                    hemi,
+                    "--o",
+                    str(brain_mask),
+                    "--noreshape",
+                    "--cortex",
+                ]
+            )
+            ctx.runner.run(
+                [
+                    "mri_binarize",
+                    "--i",
+                    str(brain_mask),
+                    "--min",
+                    "0.00001",
+                    "--o",
+                    str(brain_mask),
+                ]
+            )
+        brain_masks.append(brain_mask)
+
+    surface_artifacts: List[Path] = []
+    final: List[Path] = []
+    for hemi in ("lh", "rh"):
+        native = native_output / f"{hemi}.betas_session{session_label}.nii.gz"
+        standard = (
+            standard_output
+            / f"{hemi}.betas_session{session_label}.{space_suffix}.nii.gz"
+        )
+        smooth = (
+            standard_output
+            / f"{hemi}.betas_session{session_label}.{space_suffix}.sm.nii.gz"
+        )
+        if ctx.overwrite or not native.exists():
+            ctx.runner.run(
+                [
+                    "mri_vol2surf",
+                    "--mov",
+                    str(beta_volume),
+                    "--reg",
+                    str(register),
+                    "--trgsubject",
+                    recon_name,
+                    "--interp",
+                    "trilin",
+                    "--projfrac",
+                    "0.5",
+                    "--hemi",
+                    hemi,
+                    "--o",
+                    str(native),
+                    "--noreshape",
+                    "--cortex",
+                ]
+            )
+        if ctx.overwrite or not standard.exists():
+            ctx.runner.run(
+                [
+                    "mri_surf2surf",
+                    "--sval",
+                    str(native),
+                    "--srcsubject",
+                    recon_name,
+                    "--trgsubject",
+                    space,
+                    "--hemi",
+                    hemi,
+                    "--tval",
+                    str(standard),
+                    "--cortex",
+                ]
+            )
+        if ctx.overwrite or not smooth.exists():
+            ctx.runner.run(
+                [
+                    "mris_fwhm",
+                    "--s",
+                    space,
+                    "--hemi",
+                    hemi,
+                    "--smooth-only",
+                    "--i",
+                    str(standard),
+                    "--fwhm",
+                    fwhm,
+                    "--o",
+                    str(smooth),
+                    "--cortex",
+                ]
+            )
+        surface_artifacts.extend([native, standard, smooth])
+        final.append(smooth)
+    _require([beta_volume, *brain_masks, *surface_artifacts], "volume_to_surface")
+    expected_trials = int(betas.shape[-1])
+    hemispheres = []
+    for hemi, smooth in zip(("lh", "rh"), final):
+        array = _surface_array(smooth)
+        if array.shape[1] != expected_trials:
+            raise ValueError(
+                f"{hemi} surface has {array.shape[1]} trials; expected {expected_trials}"
+            )
+        if not np.isfinite(array).all():
+            raise ValueError(f"{hemi} smoothed surface betas contain NaN or Inf")
+        hemispheres.append(
+            {
+                "hemisphere": hemi,
+                "path": str(smooth),
+                "shape": list(array.shape),
+                "finite": True,
+            }
+        )
+    report = _write_json(
+        Path(ctx.outputs["qc_dir"]) / "surface_validation.json",
+        {
+            "valid": True,
+            "subject": ctx.subject,
+            "session": ctx.session,
+            "space": space,
+            "smoothing_fwhm": float(fwhm),
+            "trials": expected_trials,
+            "nonfinite_beta_voxels_preserved": nonfinite_beta_voxels,
+            "brain_masks": [str(path) for path in brain_masks],
+            "hemispheres": hemispheres,
+        },
+    )
+    return [beta_volume, *brain_masks, *surface_artifacts, report]
+
+
+def _surface_array(path: Path) -> np.ndarray:
+    data = np.asarray(nib.load(str(path)).get_fdata()).squeeze()
+    if data.ndim == 1:
+        data = data[:, None]
+    if data.ndim != 2:
+        raise ValueError(
+            f"expected 2D surface data after squeeze, got {data.shape} from {path}"
+        )
+    return data
+
+
+def mask_betas(ctx: StageContext) -> List[Path]:
+    space = ctx.config.data["surface"]["space"]
+    glm_name = "betas_fithrf_GLMdenoise_RR"
+    session_label = ctx.session_label
+    space_suffix = "fs5" if space == "fsaverage5" else "fs"
+    surface = Path(ctx.outputs["surface_dir"]) / ctx.subject / space / glm_name
+    arrays = [
+        _surface_array(
+            surface
+            / f"{hemi}.betas_session{session_label}.{space_suffix}.sm.nii.gz"
+        )
+        for hemi in ("lh", "rh")
+    ]
+    data = np.concatenate(arrays, axis=0)
+    mask_template = ctx.config.data["surface"]["mask"]
+    masks = [
+        np.asarray(nib.load(mask_template.format(hemi=hemi)).get_fdata()).squeeze() != 0
+        for hemi in ("lh", "rh")
+    ]
+    for hemi, array, hemi_mask in zip(("lh", "rh"), arrays, masks):
+        if hemi_mask.ndim != 1 or hemi_mask.shape[0] != array.shape[0]:
+            raise ValueError(
+                f"{hemi} mask shape {hemi_mask.shape} does not match surface "
+                f"vertices {array.shape[0]}"
+            )
+    mask = np.concatenate(masks)
+    if mask.shape[0] != data.shape[0]:
+        raise ValueError(
+            f"surface mask has {mask.shape[0]} vertices but beta data has {data.shape[0]}"
+        )
+    extraction = ctx.config.data["beta_extraction"]
+    num_runs = len(ctx.config.data["selection"]["runs"])
+    keep = trial_keep_mask(
+        num_runs, int(extraction["stimuli_per_run"]), int(extraction["remove_every_n"])
+    )
+    if keep.shape[0] != data.shape[1]:
+        raise ValueError(
+            f"trial rule expects {keep.shape[0]} betas but surface data has {data.shape[1]}"
+        )
+    masked = data[mask][:, keep]
+    # Preserve save_beta_from_fs5.py's data_type='full' hierarchy and names.
+    output = Path(ctx.outputs["masked_beta_dir"]) / "full" / ctx.subject / space
+    output.mkdir(parents=True, exist_ok=True)
+    beta_path = output / f"session{session_label}_betas.npy"
+    metadata_path = output / f"session{session_label}_metadata.npy"
+    np.save(beta_path, masked)
+    start_stim_idx = int(extraction.get("start_stim_idx", 0))
+    metadata = {
+        "session": session_label,
+        "num_stimuli": int(masked.shape[1]),
+        "start_stim_idx": start_stim_idx,
+        "end_stim_idx": start_stim_idx + int(masked.shape[1]) - 1,
+        "data_shape": tuple(masked.shape),
+        "num_vertices": int(masked.shape[0]),
+        "surface_vertices": int(data.shape[0]),
+        "input_trials": int(data.shape[1]),
+        "runs": ctx.config.data["selection"]["runs"],
+        "stimuli_per_run": int(extraction["stimuli_per_run"]),
+        "remove_every_n": int(extraction["remove_every_n"]),
+        "removed_trial_indices": np.flatnonzero(~keep),
+        "space": space,
+    }
+    np.save(metadata_path, metadata)
+    return [beta_path, metadata_path]
+
+
+def qc_report(ctx: StageContext) -> List[Path]:
+    qc_dir = Path(ctx.outputs["qc_dir"])
+    reports = {}
+    for path in sorted(qc_dir.glob("*.json")):
+        if path.name == "qc_summary.json":
+            continue
+        try:
+            reports[path.stem] = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            reports[path.stem] = {"error": "invalid JSON"}
+    tasks = ctx.state.status(ctx.run_id)
+    summary = {
+        "run_id": ctx.run_id,
+        "subject": ctx.subject,
+        "session": ctx.session,
+        "tasks": tasks,
+        "reports": reports,
+        "valid": all(
+            task["status"] == "completed"
+            for task in tasks
+            if task["stage"] != "qc_report"
+        ),
+    }
+    json_path = _write_json(qc_dir / "qc_summary.json", summary)
+    rows = "".join(
+        f"<tr><td>{html.escape(task['stage'])}</td><td>{html.escape(task['status'])}</td><td>{html.escape(task.get('error') or '')}</td></tr>"
+        for task in tasks
+    )
+    html_path = qc_dir / "qc_report.html"
+    html_path.write_text(
+        "<!doctype html><html><head><meta charset='utf-8'><title>fMRI pipeline QC</title>"
+        "<style>body{font-family:sans-serif;max-width:1100px;margin:2rem auto}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:.5rem}</style>"
+        f"</head><body><h1>fMRI pipeline QC</h1><p>Run {html.escape(ctx.run_id)} — {html.escape(ctx.subject)} / {html.escape(ctx.session)}</p>"
+        f"<table><thead><tr><th>Stage</th><th>Status</th><th>Error</th></tr></thead><tbody>{rows}</tbody></table></body></html>",
+        encoding="utf-8",
+    )
+    return [json_path, html_path]
+
+
+STAGE_FUNCTIONS: Dict[str, Callable[[StageContext], List[Path]]] = {
+    "discover": discover,
+    "generate_config": generate_config,
+    "validate_config": validate_config,
+    "convert_bids": convert_bids,
+    "bids_validate": bids_validate,
+    "dicom_bids_audit": dicom_bids_audit,
+    "anat_fieldmap": anat_fieldmap,
+    "freesurfer_prepare": freesurfer_prepare,
+    "preprocess_func": preprocess_func,
+    "validate_design": validate_design,
+    "glmsingle": glmsingle,
+    "volume_to_surface": volume_to_surface,
+    "mask_betas": mask_betas,
+    "qc_report": qc_report,
+}
+
+STAGE_CONFIG_SECTIONS: Dict[str, Sequence[str]] = {
+    "discover": ("dataset", "selection"),
+    "generate_config": ("dataset", "outputs", "selection"),
+    # Full validation always runs before orchestration. Keeping this audit stage
+    # independent of scientific sections lets each downstream stage own its
+    # actual dependencies (for example, attaching a design must not invalidate
+    # completed image preprocessing).
+    "validate_config": ("schema_version",),
+    "convert_bids": ("dataset", "outputs", "selection", "conversion"),
+    "bids_validate": ("outputs", "selection", "anatomical"),
+    "dicom_bids_audit": ("dataset", "outputs", "selection"),
+    "anat_fieldmap": ("outputs", "anatomical", "preprocessing"),
+    "freesurfer_prepare": ("outputs", "freesurfer", "anatomical"),
+    "preprocess_func": (
+        "outputs",
+        "selection",
+        "anatomical",
+        "preprocessing",
+        "freesurfer",
+    ),
+    "validate_design": ("outputs", "selection", "glm"),
+    "glmsingle": ("outputs", "selection", "glm"),
+    "volume_to_surface": ("outputs", "selection", "freesurfer", "surface"),
+    "mask_betas": ("outputs", "selection", "surface", "beta_extraction"),
+    "qc_report": ("outputs", "selection"),
+}

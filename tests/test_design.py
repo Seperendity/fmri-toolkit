@@ -1,0 +1,41 @@
+from pathlib import Path
+
+import nibabel as nib
+import numpy as np
+
+from fmri_pipeline.design import (
+    load_design_runs,
+    remove_inactive_conditions,
+    trial_keep_mask,
+    validate_design_alignment,
+)
+
+
+def test_design_alignment_and_inactive_condition_removal(tmp_path: Path):
+    design = np.zeros((1, 2, 5, 4), dtype=np.float32)
+    design[0, 0, 0, 1] = 1
+    design[0, 1, 1, 2] = 1
+    design_path = tmp_path / "design.npy"
+    np.save(design_path, design)
+    runs, summary = load_design_runs(design_path, [0, 1])
+    assert summary.runs == 2
+    assert summary.events_per_run == [1, 1]
+    trimmed, indices = remove_inactive_conditions(runs)
+    assert indices.tolist() == [1, 2]
+    assert trimmed[0].shape == (5, 2)
+
+    paths = []
+    for index in range(2):
+        path = tmp_path / f"run-{index}.nii.gz"
+        nib.save(
+            nib.Nifti1Image(np.zeros((2, 2, 2, 7), dtype=np.float32), np.eye(4)), path
+        )
+        paths.append(path)
+    report = validate_design_alignment(runs, paths, drop_last_trs=2)
+    assert [row["design_rows"] for row in report] == [5, 5]
+
+
+def test_trial_keep_mask_matches_repository_rule():
+    mask = trial_keep_mask(1, stimuli_per_run=105, remove_every_n=21)
+    assert np.flatnonzero(~mask).tolist() == [20, 41, 62, 83, 104]
+    assert int(mask.sum()) == 100

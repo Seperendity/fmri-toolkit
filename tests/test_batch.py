@@ -1,0 +1,240 @@
+import json
+from pathlib import Path
+
+import numpy as np
+import yaml
+
+from fmri_pipeline.batch import (
+    SessionCandidate,
+    attach_designs,
+    build_batch_plan,
+    confirm_batch,
+    load_batch,
+    session_candidate,
+)
+from fmri_pipeline.config import PipelineConfig
+from fmri_pipeline.discovery import DicomSeries
+
+
+def _series(tmp_path: Path, *, t1: bool) -> list:
+    source = str(tmp_path.resolve())
+
+    def item(number, kind, echo=None):
+        return DicomSeries(
+            series_number=number,
+            description="TASK1" if kind == "bold" else kind,
+            protocol="TASK1" if kind == "bold" else kind,
+            modality="MR",
+            kind=kind,
+            json_path=str(tmp_path / f"{kind}.json"),
+            source_dir=source,
+            file_count=334 if kind == "bold" else 1,
+            repetition_time=1.5 if kind == "bold" else None,
+            echo_time=echo,
+            effective_echo_spacing=0.000275003 if kind == "bold" else None,
+            phase_encoding_direction="j-" if kind == "bold" else None,
+            slice_timing_count=60 if kind == "bold" else 0,
+        )
+
+    result = [
+        item(6, "bold"),
+        item(3, "magnitude1", 0.00492),
+        item(4, "magnitude2", 0.00738),
+        item(5, "phasediff", 0.00738),
+    ]
+    if t1:
+        result.append(item(2, "t1w"))
+    return result
+
+
+def _candidate(path: Path, timestamp: str, *, t1: bool) -> SessionCandidate:
+    path.mkdir(parents=True)
+    return SessionCandidate(path, _series(path, t1=t1), timestamp, "test")
+
+
+def test_session_time_prefers_dicom_metadata_and_falls_back_to_directory(tmp_path):
+    source = tmp_path / "scan_20250606_145246_163000"
+    source.mkdir()
+    sidecar = tmp_path / "series.json"
+    sidecar.write_text(
+        json.dumps({"AcquisitionDateTime": "20250607120102.123456"}), encoding="utf-8",
+    )
+    series = _series(source, t1=True)
+    series[0] = DicomSeries(**{**series[0].__dict__, "json_path": str(sidecar)})
+    candidate = session_candidate(source, series)
+    assert candidate.acquisition_time == "20250607120102123456"
+    assert candidate.time_source == "dicom_metadata"
+
+    fallback = session_candidate(source, _series(source, t1=True))
+    assert fallback.acquisition_time == "20250606145246000000"
+    assert fallback.time_source == "directory_timestamp"
+
+
+def test_batch_plan_orders_sessions_reuses_t1_and_allows_pending_design(tmp_path):
+    data_root = tmp_path / "raw"
+    later = _candidate(
+        data_root / "scan_20250608_120000", "20250608120000000000", t1=False
+    )
+    earlier = _candidate(
+        data_root / "scan_20250607_120000", "20250607120000000000", t1=True
+    )
+    batch_path = build_batch_plan(
+        data_root=data_root,
+        workdir=tmp_path / "workdirs" / "sub-05",
+        subject="sub-05",
+        candidates=[later, earlier],
+        design_root=None,
+        selected_runs=None,
+        dataset_id="visual-study",
+        authors=["Researcher"],
+        freesurfer_subject="sub05",
+    )
+    batch = yaml.safe_load(batch_path.read_text())
+    assert [item["session"] for item in batch["sessions"]] == ["ses-01", "ses-02"]
+    assert batch["anatomy_session"] == "ses-01"
+    assert batch_path.with_name("batch_manifest.tsv").is_file()
+
+    first = PipelineConfig.from_file(batch["sessions"][0]["config"])
+    second = PipelineConfig.from_file(batch["sessions"][1]["config"])
+    shared_preproc = str((tmp_path / "workdirs" / "sub-05" / "preproc").resolve())
+    shared_workdir = str((tmp_path / "workdirs" / "sub-05").resolve())
+    assert first.data["outputs"]["workdir"] == shared_workdir
+    assert second.data["outputs"]["workdir"] == shared_workdir
+    assert first.data["outputs"]["preproc_dir"] == shared_preproc
+    assert second.data["outputs"]["preproc_dir"] == shared_preproc
+    assert first.design_pending and second.design_pending
+    assert first.data["anatomical"]["t1_selector"] == {
+        "strategy": "same_session_first_valid"
+    }
+    selector = second.data["anatomical"]["t1_selector"]
+    assert selector["strategy"] == "shared_session_preprocessed"
+    assert selector["source_session"] == "ses-01"
+    assert selector["t1_path"].endswith("sub-05_ses-01_T1w.nii.gz")
+    assert selector["preproc_dir"] == str(
+        (
+            tmp_path
+            / "workdirs"
+            / "sub-05"
+            / "preproc"
+            / "sub-05"
+            / "ses-01"
+            / "anat_fieldmap"
+        ).resolve()
+    )
+
+    result = confirm_batch(batch_path, "Reviewer")
+    assert result["confirmed_parameters"] > 0
+    PipelineConfig.from_file(batch["sessions"][1]["config"]).assert_runnable(
+        "preprocess_func"
+    )
+
+
+def test_attach_designs_updates_pending_batch_configs(tmp_path):
+    data_root = tmp_path / "raw"
+    candidate = _candidate(
+        data_root / "scan_20250607_120000", "20250607120000000000", t1=True
+    )
+    batch_path = build_batch_plan(
+        data_root=data_root,
+        workdir=tmp_path / "workdirs" / "sub-05",
+        subject="sub-05",
+        candidates=[candidate],
+        design_root=None,
+        selected_runs=None,
+        dataset_id="visual-study",
+        authors=["Researcher"],
+        freesurfer_subject="sub05",
+    )
+    design_root = tmp_path / "design"
+    design_root.mkdir()
+    design = np.zeros((1, 1, 332, 105), dtype=np.float32)
+    for index in range(105):
+        design[0, 0, index, index] = 1
+    np.save(design_root / "ses-01.npy", design)
+    batch = yaml.safe_load(batch_path.read_text())
+    config = PipelineConfig.from_file(batch["sessions"][0]["config"])
+    func = Path(config.data["outputs"]["bids_dir"]) / "sub-05" / "ses-01" / "func"
+    func.mkdir(parents=True)
+    bold = func / "sub-05_ses-01_task-visual_run-01_bold.nii.gz"
+    bold.write_bytes(b"fixture")
+    bold.with_name("sub-05_ses-01_task-visual_run-01_bold.json").write_text(
+        json.dumps({"RepetitionTime": 1.5}), encoding="utf-8"
+    )
+
+    result = attach_designs(batch_path, design_root)
+    assert not result["missing_sessions"]
+    assert result["attached"][0]["status"] == "auto_verified"
+    assert len(result["attached"][0]["events_written"]) == 1
+    assert bold.with_name("sub-05_ses-01_task-visual_run-01_events.tsv").is_file()
+    batch = yaml.safe_load(batch_path.read_text())
+    config = PipelineConfig.from_file(batch["sessions"][0]["config"])
+    assert not config.design_pending
+    assert config.data["glm"]["drop_last_trs"] == 2
+    assert config.data["glm"]["design"]["path"].endswith("ses-01.npy")
+
+
+def test_attach_design_accepts_dynamic_nonnegative_drop_and_rejects_conflict(tmp_path):
+    data_root = tmp_path / "raw"
+    candidate = _candidate(
+        data_root / "scan_20250607_120000", "20250607120000000000", t1=True
+    )
+    batch_path = build_batch_plan(
+        data_root=data_root,
+        workdir=tmp_path / "workdirs" / "sub-05",
+        subject="sub-05",
+        candidates=[candidate],
+        design_root=None,
+        selected_runs=None,
+        dataset_id="visual-study",
+        authors=["Researcher"],
+        freesurfer_subject="sub05",
+    )
+    design_root = tmp_path / "design"
+    design_root.mkdir()
+    design = np.zeros((1, 1, 331, 105), dtype=np.float32)
+    for index in range(105):
+        design[0, 0, index, index] = 1
+    design_path = design_root / "ses-01.npy"
+    np.save(design_path, design)
+
+    result = attach_designs(batch_path, design_root)
+    assert not result["rejected"]
+    batch = yaml.safe_load(batch_path.read_text())
+    config_path = Path(batch["sessions"][0]["config"])
+    assert PipelineConfig.from_file(config_path).data["glm"]["drop_last_trs"] == 3
+
+    invalid = np.zeros((1, 1, 335, 105), dtype=np.float32)
+    for index in range(105):
+        invalid[0, 0, index, index] = 1
+    np.save(design_path, invalid)
+    rejected = attach_designs(batch_path, design_root)
+    assert rejected["rejected"][0]["status"] == "conflict"
+    assert PipelineConfig.from_file(config_path).design_pending
+
+
+def test_batch_manifest_rejects_manual_session_reordering(tmp_path):
+    data_root = tmp_path / "raw"
+    first = _candidate(
+        data_root / "scan_20250607_120000", "20250607120000000000", t1=True
+    )
+    second = _candidate(
+        data_root / "scan_20250608_120000", "20250608120000000000", t1=False
+    )
+    batch_path = build_batch_plan(
+        data_root=data_root,
+        workdir=tmp_path / "workdirs" / "sub-05",
+        subject="sub-05",
+        candidates=[first, second],
+        design_root=None,
+        selected_runs=None,
+        dataset_id="visual-study",
+        authors=["Researcher"],
+        freesurfer_subject="sub05",
+    )
+    payload = yaml.safe_load(batch_path.read_text())
+    payload["sessions"].reverse()
+    batch_path.write_text(yaml.safe_dump(payload, sort_keys=False))
+    import pytest
+
+    with pytest.raises(ValueError, match="chronological"):
+        load_batch(batch_path)

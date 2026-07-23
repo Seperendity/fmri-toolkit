@@ -1,5 +1,13 @@
 # GLM Beta Processing Scripts
 
+> The configuration-driven `fmri-agent` stage is the preferred entry point for
+> new processing. After preprocessing QC is accepted, run
+> `fmri-agent run --config <pipeline.yaml> --from-stage validate_design --stage mask_betas --auto-runs`.
+> For multiple sessions, use `fmri-agent run-glm-sessions --batch <batch.yaml>
+> --subject sub-03 --sessions 07,09,10`.
+> `--run-id` may be omitted; it identifies the pipeline execution, not an fMRI run.
+> The standalone scripts below are retained for historical compatibility.
+
 This directory contains three Python scripts for processing fMRI data using GLM (General Linear Model) analysis. These scripts handle the complete pipeline starting from GLM parameter estimation in volume space, followed by volume-to-surface conversion, and culminating in the final extraction and masking of beta coefficients.
 
 ---

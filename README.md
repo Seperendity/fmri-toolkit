@@ -5,386 +5,373 @@
 [![FreeSurfer](https://img.shields.io/badge/FreeSurfer-6.0.0-green.svg)](https://surfer.nmr.mgh.harvard.edu/)
 [![FSL](https://img.shields.io/badge/FSL-6.0.5-orange.svg)](https://fsl.fmrib.ox.ac.uk/fsl/)
 
-A comprehensive toolkit for processing functional MRI (fMRI) data, from DICOM conversion through preprocessing to GLM-based beta coefficient extraction. This toolkit provides an end-to-end pipeline for neuroimaging research with support for parallel processing and surface-based analysis.
+面向视觉任务 fMRI 的配置驱动、可复现端到端处理工具。当前版本在保留原始处理
+脚本科学参数和核心输出行为的基础上，将分散脚本整合为可审计、可恢复，并适合
+多 session 批处理的统一流水线。
 
----
+核心优势：
 
-## Table of Contents
+- **配置即协议**：每个 session 的科学参数、输入选择和输出位置集中保存在
+  `pipeline.yaml`，减少脚本内硬编码和人工路径错误。
+- **可靠续跑**：任务状态、输入、实现和工具链指纹共同决定结果能否复用；已完成且
+  输出未变化的阶段自动跳过，参数变化时相关阶段重新计算。
+- **分阶段 QC**：BIDS 审计、预处理产物、设计矩阵对齐、GLM 输入和 beta 输出均有
+  独立检查点，长时间计算前先阻断不一致输入。
+- **多 session 编排**：自动管理 session 顺序、共享 T1/registration、run 映射和
+  GLM 到 masked beta 的批量执行。
+- **可验证复现**：支持固定 slice timing、结构化命令日志、SQLite 状态记录和历史
+  预处理产物的逐文件 SHA-256 对照。
 
-- [fMRI Toolkit](#fmri-toolkit)
-  - [Table of Contents](#table-of-contents)
-  - [Overview](#overview)
-  - [Features](#features)
-  - [Directory Structure](#directory-structure)
-  - [Installation \& Prerequisites](#installation--prerequisites)
-    - [Software Requirements](#software-requirements)
-    - [Python Dependencies](#python-dependencies)
-    - [Environment Setup](#environment-setup)
-  - [Pipeline Workflow](#pipeline-workflow)
-  - [Quick Start](#quick-start)
-    - [Step 1: Convert DICOM to BIDS](#step-1-convert-dicom-to-bids)
-    - [Step 2: Preprocess fMRI Data](#step-2-preprocess-fmri-data)
-    - [Step 3: Run GLM Analysis](#step-3-run-glm-analysis)
-  - [Module Documentation](#module-documentation)
-    - [1. BIDS Conversion](#1-bids-conversion)
-    - [2. fMRI Preprocessing](#2-fmri-preprocessing)
-    - [3. GLM Beta Analysis](#3-glm-beta-analysis)
-  - [Data Organization](#data-organization)
-    - [Expected Input Structure (BIDS)](#expected-input-structure-bids)
-    - [Output Structure (Preprocessed)](#output-structure-preprocessed)
-    - [Output Structure (GLM Results)](#output-structure-glm-results)
-  - [Contributing](#contributing)
-    - [Code Style](#code-style)
-  - [License](#license)
-  - [Acknowledgments](#acknowledgments)
-
----
-
-## Overview
-
-The **fMRI Toolkit** is designed for researchers working with functional neuroimaging data. It provides a modular, reproducible pipeline that handles:
-
-1. **DICOM to BIDS Conversion** — Automated batch conversion of raw DICOM files to the standardized Brain Imaging Data Structure (BIDS) format
-2. **fMRI Preprocessing** — Parallel preprocessing including slice timing correction, motion correction, distortion correction, and registration
-3. **GLM Analysis** — General Linear Model analysis using GLMsingle for single-trial beta estimation in volume space, followed by surface conversion and visual cortex extraction
-
-The toolkit is optimized for large-scale studies with multiple subjects and sessions, featuring parallel processing capabilities and resume functionality.
-
----
-
-## Features
-
-- 🔄 **Automated BIDS Conversion** — Batch processing of DICOM files with validation
-- ⚡ **Parallel Processing** — Multi-worker architecture for efficient preprocessing
-- 🧠 **Surface-Based Analysis** — FreeSurfer integration for cortical surface mapping
-- 📊 **GLMsingle Integration** — State-of-the-art single-trial beta estimation
-- 🔧 **Distortion Correction** — Fieldmap-based EPI distortion correction
-- 📁 **Resume Functionality** — Automatic detection and skipping of completed sessions
-- 📝 **Comprehensive Logging** — Detailed logs for debugging and quality control
-- ✅ **BIDS Validation** — Built-in tools to verify conversion accuracy
-
----
-
-## Directory Structure
-
-```
-fmri-toolkit/
-├── README.md                          # This file
-├── bids_conversion/                   # DICOM to BIDS conversion tools
-│   ├── README.md                      # Detailed module documentation
-│   ├── dcm2bids_batch.py              # Batch DICOM conversion script
-│   ├── check_bids.py                  # BIDS validation tool
-│   ├── config.json                    # dcm2bids configuration
-│   └── run_scripts/                   # Helper scripts
-├── fMRI_preprocessing/                # Preprocessing pipeline
-│   ├── README.md                      # Detailed module documentation
-│   └── fmri_preprocessing_parallel.py # Parallel preprocessing script
-└── glm_beta/                          # GLM analysis and beta extraction
-    ├── README.md                      # Detailed module documentation
-    ├── glmsingle_session.py           # GLMsingle analysis script
-    ├── v2fs.py                        # Volume-to-surface conversion
-    └── save_beta_from_fs5.py          # Beta coefficient extraction
+```mermaid
+flowchart LR
+    dicom["DICOM"] --> bids["BIDS 转换"]
+    bids --> bids_qc{"BIDS 验证与审计"}
+    bids_qc --> anat["T1 / 场图预处理"]
+    anat --> func["功能预处理<br/>时序、运动、畸变校正与 2 mm 重采样"]
+    func --> design_qc{"设计验证<br/>run、TR 与设计行对齐"}
+    design_qc --> glm["GLMsingle<br/>体积空间 beta"]
+    glm --> native["native surface"]
+    native --> fsaverage["fsaverage5"]
+    fsaverage --> smooth["4 mm FWHM smoothing"]
+    smooth --> mask["ROI mask 与 trial 筛选"]
+    mask --> output["masked beta 与 metadata"]
 ```
 
----
+推荐使用 multi-session batch。每个 session 保留独立配置、日志、状态和 QC；同一
+subject 的预处理数据、FreeSurfer registration 和 ROI 使用共享目录。
 
-## Installation & Prerequisites
+## 安装
 
-### Software Requirements
-
-| Software             | Version       | Purpose                                     |
-| -------------------- | ------------- | ------------------------------------------- |
-| **Python**     | 3.9.21        | Core scripting language                     |
-| **FreeSurfer** | 6.0.0         | Surface reconstruction, registration        |
-| **FSL**        | 6.0.5         | Motion/distortion correction, preprocessing |
-| **dcm2bids**   | 3.2.0         | DICOM to BIDS conversion                    |
-| **dcm2niix**   | v1.0.20250505 | NIfTI conversion (dcm2bids dependency)      |
-
-### Python Dependencies
+依赖 Python 3.9+、dcm2bids/dcm2niix、FSL、FreeSurfer 和 BIDS Validator。
 
 ```bash
-# Core dependencies
-pip install numpy scipy nibabel matplotlib
-
-# For GLM analysis
-pip install git+https://github.com/cvnlab/GLMsingle.git
-
-# For BIDS validation
-pip install pydicom
+conda activate fmri
+python -m pip install -e .
+fmri-agent --help
 ```
 
-### Environment Setup
+`fmri-agent` 等价于 `python -m fmri_pipeline.cli`。
 
-Ensure FreeSurfer and FSL are properly configured:
+## Multi-session 流程
+
+以下命令中的路径均为示例。原始数据根目录下的每个一级子目录代表一次采集。
+
+### 1. 生成计划
 
 ```bash
-# FreeSurfer setup
-export FREESURFER_HOME=/usr/local/freesurfer
-source $FREESURFER_HOME/SetUpFreeSurfer.sh
-export SUBJECTS_DIR=/path/to/your/subjects
-
-# FSL setup
-export FSLDIR=/usr/local/fsl
-source $FSLDIR/etc/fslconf/fsl.sh
+fmri-agent plan-batch \
+  --data-root <SUBJECT_RAW_ROOT> \
+  --workdir <SUBJECT_WORKDIR> \
+  --subject sub-05 \
+  --dataset-id visual-study \
+  --author Visual-Lab \
+  --freesurfer-subject sub05 \
+  --anatomy-session ses-01 \
+  --slice-timing-file /cy/data/bids/tcustom_epi.txt
 ```
 
----
+重要参数：
 
-## Pipeline Workflow
+| 参数 | 作用 |
+|---|---|
+| `--data-root` | 包含该 subject 所有原始采集目录的根目录 |
+| `--workdir` | batch 配置、状态、日志和全部新结果的保存目录 |
+| `--subject` | BIDS subject，例如 `sub-05` |
+| `--freesurfer-subject` | `$SUBJECTS_DIR` 中已有的重建名称，例如 `sub05` |
+| `--anatomy-session` | T1 来源 session；只有首次采集 T1 时指定 `ses-01` |
+| `--slice-timing-file` | 固定 tcustom 文件；严格复现原脚本时必须指定 |
+| `--runs` | 可选，只处理指定 run，例如 `--runs 01 02 03 04`；默认自动发现全部 |
+| `--design-root` | 可选，设计矩阵已准备好时可在规划阶段直接指定 |
 
-The toolkit implements a three-stage pipeline for complete fMRI data processing:
+`plan-batch` 按采集时间分配 `ses-01...ses-NN`，生成：
 
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                           fMRI PROCESSING PIPELINE                          │
-├─────────────────────────────────────────────────────────────────────────────┤
-│                                                                             │
-│  ┌──────────────────┐      ┌──────────────────┐     ┌──────────────────┐    │
-│  │  STAGE 1         │      │  STAGE 2         │     │  STAGE 3         │    │
-│  │  BIDS Conversion │──▶  │ Preprocessing    |───▶ │  GLM Analysis    │    │  
-│  └──────────────────┘      └──────────────────┘     └──────────────────┘    │
-│         │                        │                       │                  │
-│         ▼                        ▼                       ▼                  │
-│  • DICOM → NIfTI          • Slice Timing          • GLMsingle (volume)      │
-│  • BIDS organization      • Motion Correction     • Beta → Surface          │
-│  • Metadata extraction    • Distortion Correction • Visual cortex extract   │
-│  • Validation             • Registration (BBR)    • fsaverage5 mapping      │
-│                                                                             │
-└─────────────────────────────────────────────────────────────────────────────┘
-```
-
----
-
-## Quick Start
-
-### Step 1: Convert DICOM to BIDS
-
-```bash
-cd bids_conversion
-
-# Convert sessions 1-10 for subject 01
-python dcm2bids_batch.py -s 01 --start-session 1 --end-session 10 \
-    -b /path/to/dicom/data \
-    -c config.json \
-    -o /path/to/bids/output
-
-# Validate the conversion
-python check_bids.py
-```
-
-### Step 2: Preprocess fMRI Data
-
-```bash
-cd fMRI_preprocessing
-
-# Single worker processing
-python fmri_preprocessing_parallel.py
-
-# Multi-worker parallel processing (run in separate terminals)
-python fmri_preprocessing_parallel.py --total-workers 4 --worker-id 0
-python fmri_preprocessing_parallel.py --total-workers 4 --worker-id 1
-python fmri_preprocessing_parallel.py --total-workers 4 --worker-id 2
-python fmri_preprocessing_parallel.py --total-workers 4 --worker-id 3
-```
-
-### Step 3: Run GLM Analysis
-
-```bash
-cd glm_beta
-
-# Run GLMsingle analysis on volume space data
-python glmsingle_session.py --subject sub-01 --sessions 1,2,3,4,5
-
-# Convert beta coefficients from volume to surface space
-python v2fs.py --sub sub-01 -ses ses-01 ses-02 --glm-type 1
-
-# Extract visual cortex vertices and save final betas
-python save_beta_from_fs5.py --sub 01 --ses 01-05 --space fsaverage5
-```
-
----
-
-## Module Documentation
-
-### 1. BIDS Conversion
-
-**Location:** `bids_conversion/`
-
-Automated batch conversion of DICOM files to BIDS format with validation.
-
-| Script                | Description                                                    |
-| --------------------- | -------------------------------------------------------------- |
-| `dcm2bids_batch.py` | Batch DICOM to BIDS conversion with auto session detection     |
-| `check_bids.py`     | Validates conversion accuracy by comparing DICOM and BIDS data |
-| `config.json`       | Configuration file defining conversion rules                   |
-
-**Key Features:**
-
-- Automatic session directory detection
-- Comprehensive logging with timestamps
-- Support for custom session naming patterns
-- Validation of DICOM file presence before conversion
-
-📖 **Detailed documentation:** [bids_conversion/README.md](bids_conversion/README.md)
-
----
-
-### 2. fMRI Preprocessing
-
-**Location:** `fMRI_preprocessing/`
-
-Parallel batch preprocessing pipeline with full distortion correction and registration.
-
-| Script                             | Description                                         |
-| ---------------------------------- | --------------------------------------------------- |
-| `fmri_preprocessing_parallel.py` | Main preprocessing pipeline with parallel execution |
-
-**Processing Steps:**
-
-1. Slice timing correction
-2. Motion correction (MCFLIRT)
-3. Fieldmap-based distortion correction
-4. Boundary-based registration (BBR) to FreeSurfer surfaces
-5. Brain mask generation
-6. Downsampling to original resolution
-
-**Key Features:**
-
-- Multi-worker parallel execution
-- Resume functionality (skips completed sessions)
-- Concurrent run processing within each worker
-- Automatic cleanup of intermediate files
-
-📖 **Detailed documentation:** [fMRI_preprocessing/README.md](fMRI_preprocessing/README.md)
-
----
-
-### 3. GLM Beta Analysis
-
-**Location:** `glm_beta/`
-
-GLM analysis pipeline for single-trial beta coefficient estimation in volume space, followed by surface projection and visual cortex extraction.
-
-**Execution Logic & Order:**
-
-The three main scripts in this module form a strict sequential pipeline and **MUST** be executed in the following chronological order, as each step directly processes computations generated by the previous one:
-
-1. **`glmsingle_session.py`** (Phase 1: Volume Beta Estimation)
-   - **Logic:** Runs GLMsingle analysis utilizing robust denoising (`GLMdenoise`) and fractional ridge regression to estimate reliable single-trial beta weights.
-   - **Data Flow:** Ingests preprocessed functional MRI volumes and design matrices ➔ Outputs raw beta coefficient matrices mapped to the original volume space.
-
-2. **`v2fs.py`** (Phase 2: Surface Projection & Standardization)
-   - **Logic:** Projects the volumetric functional betas onto subject-specific FreeSurfer native cortical surfaces, transforming these representations onto standardized functional templates (like `fsaverage` or `fsaverage5`) along with appropriate spatial smoothing (e.g., 4mm FWHM).
-   - **Data Flow:** Takes volumetric beta arrays from Phase 1 ➔ Outputs smoothed, normalized cortical surface mappings across hemispheres.
-
-3. **`save_beta_from_fs5.py`** (Phase 3: ROI Extraction & Cleanup)
-   - **Logic:** Applies region-of-interest masks (e.g., NSD general visual cortex mask) to target functional centers, systematically removes non-stimulus runs (such as button-pressing intervals), and joins hemispheric maps.
-   - **Data Flow:** Extracts and decodes surface templates from Phase 2 ➔ Outputs final, pure 1D region-of-interest vertex vectors mathematically ready for downstream predictive analysis or multivariate modeling.
-
-**Key Features:**
-
-- **Optimized Beta Estimation:** Leverages `GLMdenoise` for data-driven temporal/spatial noise reduction and fractional ridge regression to ensure stable and robust single-trial beta responses.
-- **Precision Surface Registration:** Conducts volume-to-surface projection natively on subject-specific FreeSurfer cortical reconstructions prior to template normalization (e.g., `fsaverage5`) and spatial smoothing.
-- **Scalable Batch Processing:** Fully supports granular command-line arguments to handle complex nested execution across multiple subjects and specific session ranges without repetitive manual scripting.
-
-📖 **Detailed documentation:** [glm_beta/README.md](glm_beta/README.md)
-
----
-
-## Data Organization
-
-### Expected Input Structure (BIDS)
-
-```
-bids_dataset/
-├── sub-01/
-│   ├── ses-01/
-│   │   ├── anat/
-│   │   │   └── sub-01_ses-01_T1w.nii.gz
-│   │   ├── func/
-│   │   │   ├── sub-01_ses-01_task-visual_run-01_bold.nii.gz
-│   │   │   ├── sub-01_ses-01_task-visual_run-02_bold.nii.gz
-│   │   │   └── ...
-│   │   └── fmap/
-│   │       ├── sub-01_ses-01_magnitude1.nii.gz
-│   │       └── sub-01_ses-01_phasediff.nii.gz
-│   ├── ses-02/
-│   │   └── ...
-│   └── ...
-└── sub-02/
-    └── ...
-```
-
-### Output Structure (Preprocessed)
-
-```
-preprocessed_data/
-├── sub-01/
-│   ├── ses-01/
-│   │   └── run-01/
-│   │       ├── f_downsampled.nii.gz          # Preprocessed functional
-│   │       └── f_skip_stc_mc_fm.nii.gz       # Full resolution output
+```text
+<SUBJECT_WORKDIR>/
+├── batch.yaml
+├── batch_manifest.tsv
+├── preproc/<SUBJECT>/
+│   ├── reg_output/
 │   ├── ROIs/
-│   │   └── brain_mask.*.nii.gz               # Brain masks
-│   └── reg_output/
-│       └── register.dof6.dat                 # Registration matrices
-└── ...
+│   └── ses-XX/run-XX/
+└── ses-XX/                  # session 工作目录，不是预处理影像目录
+    ├── pipeline.yaml
+    ├── run_manifest.json
+    ├── state.sqlite
+    ├── logs/
+    └── qc/
 ```
 
-### Output Structure (GLM Results)
+以上结构仅适用于 `plan-batch`。使用单 session 的 `plan` 时，
+`<SESSION_WORKDIR>` 本身就是 session 工作目录，不会再创建顶层 `ses-XX/`：
 
-```
-glm_outputs/
-├── GLMsingle_outputs/
-│   └── sub-01/
-│       └── func1pt8mm/
-│           └── ses-01/
-│               └── TYPED_FITHRF_GLMDENOISE_RR.npy
-└── masked_betas/
-    └── full/
-        └── sub-01/
-            └── fsaverage5/
-                ├── session01_betas.npy
-                └── session01_metadata.npy
+```text
+<SESSION_WORKDIR>/
+├── pipeline.yaml
+├── run_manifest.json
+├── state.sqlite
+├── logs/
+├── qc/
+└── preproc/<SUBJECT>/ses-XX/run-XX/
 ```
 
----
+### 2. 核对并确认
 
-## Contributing
+先检查 `batch_manifest.tsv` 中的 session 顺序、run 映射、T1 来源和设计状态，再执行：
 
-Contributions are welcome! Please follow these guidelines:
+```bash
+fmri-agent confirm-batch \
+  --batch <SUBJECT_WORKDIR>/batch.yaml \
+  --reviewer <REVIEWER>
+```
 
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit your changes (`git commit -m 'Add amazing feature'`)
-4. Push to the branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
+`confirm-batch` 只记录人工确认，不执行影像处理。未确认的 batch 不能运行。
 
-### Code Style
+### 3. 分阶段预处理
 
-- Include docstrings for all functions
-- Update documentation for new features
+```bash
+fmri-agent run-batch \
+  --batch <SUBJECT_WORKDIR>/batch.yaml \
+  --stage dicom_bids_audit
 
----
+fmri-agent run-batch \
+  --batch <SUBJECT_WORKDIR>/batch.yaml \
+  --stage anat_fieldmap
 
-## License
+fmri-agent run-batch \
+  --batch <SUBJECT_WORKDIR>/batch.yaml \
+  --stage preprocess_func
+```
 
-This project is licensed under the MIT License.
+`--stage` 指定终止阶段，不是“只执行这一个阶段”。`run-batch` 从第一个阶段
+运行到该终点；已通过且输入未变化的阶段会复用。因此也可以只执行：
 
----
+```bash
+fmri-agent run-batch \
+  --batch <SUBJECT_WORKDIR>/batch.yaml \
+  --stage preprocess_func
+```
 
-## Acknowledgments
+该命令会依次覆盖包括 `dicom_bids_audit` 在内的全部必要上游阶段，直到
+`preprocess_func`。前面的三个命令分开运行只是为了设置 QC 检查点，并非必须。
+`run-batch` 不提供 `--from-stage`；单 session 的 `run/resume` 才能显式指定起点。
 
-This toolkit builds upon several excellent open-source projects:
+预处理目录与原始脚本一致：
 
-- [FreeSurfer](https://surfer.nmr.mgh.harvard.edu/) — Cortical surface reconstruction
-- [FSL](https://fsl.fmrib.ox.ac.uk/fsl/) — FMRI preprocessing tools
-- [dcm2bids](https://unfmontreal.github.io/Dcm2Bids/) — DICOM to BIDS conversion
-- [GLMsingle](https://github.com/cvnlab/GLMsingle) — Single-trial beta estimation
-- [NiBabel](https://nipy.org/nibabel/) — Neuroimaging file I/O
+```text
+<SUBJECT_WORKDIR>/preproc/<SUBJECT>/
+├── reg_output/          # 仅 ses-01/run-01 生成，所有 session 共享
+├── ROIs/                # subject 级共享
+├── ses-01/run-XX/
+├── ses-02/run-XX/
+└── ses-NN/run-XX/
+```
 
----
+后续 session 如果找不到 `ses-01/run-01` 生成的 `reg_output` 会直接失败，不会自行
+生成或覆盖另一套 registration。
 
-<p align="center">
-  Made with ❤️ for the neuroimaging community
-</p>
+### 4. 中断后续跑
+
+```bash
+fmri-agent resume \
+  --config <SESSION_WORKDIR>/pipeline.yaml \
+  --from-stage preprocess_func \
+  --stage preprocess_func \
+  --run-id <PIPELINE_RUN_ID>
+```
+
+`PIPELINE_RUN_ID` 是任务状态标识，不是影像 `run-01`。不指定时使用该配置状态库中
+最近一次任务。程序按 run 编号检查核心预处理产物；完整 run 自动跳过，不完整 run
+从头处理。
+
+续跑时必须保持：
+
+```yaml
+execution:
+  overwrite: false
+```
+
+不要添加 `--force preprocess_func`，否则完整 run 也会重新处理。`--force <STAGE>`
+仅用于明确需要重建某个阶段时。
+
+查看状态：
+
+```bash
+fmri-agent status \
+  --config <SESSION_WORKDIR>/pipeline.yaml \
+  --run-id <PIPELINE_RUN_ID>
+```
+
+### 5. 挂载设计矩阵
+
+支持 `sub-05_ses-01.npy`、`ses-01.npy`、`session_01.npy`、`session-01.npy`
+或 `01.npy` 等命名。
+
+```bash
+fmri-agent attach-design \
+  --batch <SUBJECT_WORKDIR>/batch.yaml \
+  --design-root <DESIGN_ROOT>
+
+fmri-agent run-batch \
+  --batch <SUBJECT_WORKDIR>/batch.yaml \
+  --stage bids_validate \
+  --force bids_validate
+
+fmri-agent run-batch \
+  --batch <SUBJECT_WORKDIR>/batch.yaml \
+  --stage validate_design
+```
+
+`attach-design` 校验 run 数、时间点、事件编码和 `drop_last_trs`，并写入
+`events.tsv`。因此需要强制重新执行一次 `bids_validate`，但不会重做影像预处理。
+
+### 6. 执行 GLM 到 masked beta
+
+`validate_design` 是进入 GLM 的 QC 门。需要先确认各 run 的功能像时间点数减去
+`drop_last_trs` 后与设计矩阵行数一致，再运行计算量较大的 GLMsingle。
+
+#### 只运行 GLMsingle
+
+逐阶段验证或只需要体积空间 beta 时，先单独完成 `validate_design`，再执行：
+
+```bash
+fmri-agent resume \
+  --config <SESSION_WORKDIR>/pipeline.yaml \
+  --from-stage glmsingle \
+  --stage glmsingle \
+  --run-id <PIPELINE_RUN_ID>
+```
+
+该命令只执行 `glmsingle`，不会重做预处理，也不会继续执行
+`volume_to_surface` 或 `mask_betas`。`fmri-agent` 等价于
+`python -m fmri_pipeline.cli`。
+
+命令行关键参数：
+
+| 参数 | 作用 |
+|---|---|
+| `--config` | 当前 session 的已确认 `pipeline.yaml` |
+| `--from-stage glmsingle` | 从 GLMsingle 开始，不重新调度已经通过的设计验证和预处理 |
+| `--stage glmsingle` | 以 GLMsingle 为终点，阻止流程自动进入表面投射 |
+| `--run-id` | 将 GLM 任务记录到已有 pipeline run；不是影像的 `run-XX` |
+| `--auto-runs` | 可选，从已有 `run-XX/f_downsampled.nii.gz` 自动选择 run；受控复现时通常使用 YAML 中明确确认的 run，不添加此参数 |
+| `--force glmsingle` | 强制重算 GLMsingle；常规首次运行或续跑不要添加 |
+
+GLMsingle 使用的主要科学参数位于 `pipeline.yaml`：
+
+| 配置 | 作用 |
+|---|---|
+| `glm.design.path` | session 设计矩阵 `.npy` |
+| `glm.design.selected_run_indices` | BIDS run 到设计矩阵 run 轴的映射 |
+| `glm.drop_last_trs` | 从每个功能 run 末尾移除、但不进入 GLM 的 TR 数 |
+| `glm.stimdur` | 每个刺激事件的持续时间，单位为秒 |
+| `glm.options.wantlibrary` | 启用候选 HRF library |
+| `glm.options.wantglmdenoise` | 启用 GLMdenoise |
+| `glm.options.wantfracridge` | 启用 fractional ridge regression |
+
+TR 从每个 BOLD sidecar 的 `RepetitionTime` 读取；所选 run 必须具有相同 TR。
+运行前还会检查所有功能像的空间形状、affine、有限值和设计对齐。完成后查看：
+
+```text
+<SESSION_WORKDIR>/qc/glm_input_validation.json
+<SESSION_WORKDIR>/qc/glm_execution.json
+<GLM_DIR>/<SUBJECT>/<SESSION>/TYPED_FITHRF_GLMDENOISE_RR.npy
+```
+
+`TYPED_FITHRF_GLMDENOISE_RR.npy` 中 `betasmd` 的形状为
+`(X, Y, Z, N_trials)`。例如 `(90, 108, 128, 420)` 表示：
+
+| 维度 | 含义 |
+|---|---|
+| `90` | 2 mm 体积空间 X 方向的体素数 |
+| `108` | 2 mm 体积空间 Y 方向的体素数 |
+| `128` | 2 mm 体积空间 Z 方向的体素数 |
+| `420` | 按 run 顺序拼接的单 trial beta 数；例如 4 个 run × 每 run 105 个 trial |
+
+第四维不是时间点数，也不是设计矩阵条件列数。GLMsingle 为每次 trial 单独估计
+一张三维 beta 图；同一条件重复出现时仍产生多个 beta，因此 416 个条件列可以对应
+420 个 trial beta。
+
+#### 运行完整 GLM 到 masked beta
+
+多个 session：
+
+```bash
+fmri-agent run-glm-sessions \
+  --batch <SUBJECT_WORKDIR>/batch.yaml \
+  --subject sub-03 \
+  --sessions 07,09,10,14,22,23,29,36,41
+```
+
+`--sessions` 使用逗号分隔。命令自动发现每个 session 已完成的 run，并依次执行
+`validate_design -> glmsingle -> volume_to_surface -> mask_betas`。metadata 的
+`start_stim_idx/end_stim_idx` 在本次指定的 session 集合内连续累计。
+
+单个 session：
+
+```bash
+fmri-agent run \
+  --config <SESSION_WORKDIR>/pipeline.yaml \
+  --from-stage validate_design \
+  --stage mask_betas \
+  --auto-runs
+```
+
+`--auto-runs` 从 `<preproc_dir>/<subject>/<session>/run-XX/f_downsampled.nii.gz`
+发现已完成 run，并同步校验 BIDS sidecar 与设计矩阵。
+
+## 单 session 规划
+
+只有一次采集时可使用：
+
+```bash
+fmri-agent plan \
+  --data <RAW_DICOM_DIR> \
+  --workdir <SESSION_WORKDIR> \
+  --subject sub-05 \
+  --session ses-01 \
+  --runs 01 02 03 04 \
+  --freesurfer-subject sub05 \
+  --slice-timing-file /cy/data/bids/tcustom_epi.txt
+```
+
+`--design` 可省略，之后再挂载设计。单独处理 `ses-02` 及以后 session 时，必须让
+配置指向已经由 `ses-01/run-01` 建立的共享 `preproc/<subject>/reg_output`。
+
+## 校验参考结果
+
+校验配置：
+
+```bash
+fmri-agent validate --config <PIPELINE_YAML> --stage preprocess_func
+```
+
+与历史预处理结果逐文件比较：
+
+```bash
+fmri-agent verify-reference \
+  --config <PIPELINE_YAML> \
+  --reference-preproc-root <REFERENCE_PREPROC_ROOT>
+```
+
+验证失败会返回非零退出码，并将详细 SHA-256 结果写入 QC JSON。
+
+## 运行约束
+
+- 严格复现原脚本时使用固定 `--slice-timing-file`；默认 BIDS timing 模式属于另一种科学参数选择。
+- `ses-01/run-01` 是唯一允许创建 subject 级 bbregister 的输入。
+- 原始 DICOM 只读；workdir 可能包含受限数据，不等同于匿名化。
+- 不建议使用 `--stage all`；应按 QC 门逐段执行。
+- 单 run 建议预留 64 GB RAM 和至少 20 GB 磁盘；batch 默认按 session 串行。
+
+## 文档与开发
+
+- [标准处理协议](STANDARD_PROCESSING_PROTOCOL.md)
+- 查看全部参数：`fmri-agent <COMMAND> --help`
+
+```bash
+python -m pytest
+ruff check fmri_pipeline tests
+black --check fmri_pipeline tests
+```
+
+MIT License

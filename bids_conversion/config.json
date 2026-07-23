@@ -31,11 +31,11 @@
       {
          "datatype": "func",
          "suffix": "bold",
-         "customLabels": "task-visual",
+         "custom_entities": "task-visual",
          "criteria": {
             "SeriesDescription": "TASK*"
          },
-         "sidecarChanges": {
+         "sidecar_changes": {
             "TaskName": "visual"
          }
       }

@@ -1,0 +1,64 @@
+# Local pipeline workdirs: generated configs, BIDS, preprocessing, QC and logs
+/sample_data_work/
+/workdirs/
+/pipeline_runs/
+
+# Local implementation planning notes superseded by the public protocol
+/AUTOMATION_REFACTOR_PLAN.md
+
+# Neuroimaging data and design arrays
+*.dcm
+*.ima
+*.IMA
+*.nii
+*.nii.gz
+*.mgh
+*.mgz
+*.npy
+*.npz
+*.mat
+*.par
+
+# Runtime state and logs
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.jsonl
+*.log
+tmp_dcm2bids/
+# Generated reports, manifests and execution records
+/*_REPORT.md
+reports/
+qc/
+*_validation.json
+*_report.json
+*_report.html
+qc_summary.json
+run_manifest.json
+batch_manifest.tsv
+batch_run_*.json
+batch_glm_sessions.json
+dry_run.json
+resolved_pipeline.*.yaml
+
+# Python caches, test output and build artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+build/
+dist/
+*.egg-info/
+
+# Local environments and editor/OS metadata
+.venv/
+venv/
+.env
+!.env.example
+.ipynb_checkpoints/
+.idea/
+.vscode/
+.DS_Store

@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fmri-toolkit-agent"
+version = "0.1.0"
+description = "Configuration-driven orchestration for the fMRI toolkit"
+requires-python = ">=3.9"
+dependencies = [
+  "numpy",
+  "PyYAML",
+  "nibabel",
+]
+
+[project.optional-dependencies]
+glm = ["glmsingle", "scipy"]
+test = ["pytest"]
+
+[project.scripts]
+fmri-agent = "fmri_pipeline.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["fmri_pipeline*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
