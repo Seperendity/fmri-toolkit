@@ -72,9 +72,23 @@ REQUIRED_SECTION_FIELDS = {
         "fieldmap_delta_te_ms",
         "output_voxel_size",
     },
-    "glm": {"design", "stimdur", "drop_last_trs", "options"},
+    "glm": {
+        "mode",
+        "hemispheres",
+        "fallback_model",
+        "design",
+        "stimdur",
+        "drop_last_trs",
+        "options",
+    },
     "freesurfer": {"mode", "subjects_dir", "subject_mapping"},
-    "surface": {"space", "smoothing_fwhm", "mask"},
+    "surface": {
+        "space",
+        "smoothing_fwhm",
+        "mask",
+        "functional_projection",
+        "filename_style",
+    },
     "beta_extraction": {"stimuli_per_run", "remove_every_n"},
     "execution": {"runner", "max_cpus", "max_memory_gb", "overwrite"},
     "review": {"parameters", "notes", "candidates"},
@@ -109,9 +123,23 @@ SECTION_FIELDS = {
         "fieldmap_delta_te_ms",
         "output_voxel_size",
     },
-    "glm": {"design", "stimdur", "drop_last_trs", "options"},
+    "glm": {
+        "mode",
+        "hemispheres",
+        "fallback_model",
+        "design",
+        "stimdur",
+        "drop_last_trs",
+        "options",
+    },
     "freesurfer": {"mode", "subjects_dir", "subject_mapping"},
-    "surface": {"space", "smoothing_fwhm", "mask"},
+    "surface": {
+        "space",
+        "smoothing_fwhm",
+        "mask",
+        "functional_projection",
+        "filename_style",
+    },
     "beta_extraction": {"stimuli_per_run", "remove_every_n", "start_stim_idx"},
     "execution": {"runner", "max_cpus", "max_memory_gb", "overwrite"},
     "review": {"parameters", "notes", "candidates"},
@@ -128,6 +156,7 @@ BLOCKING_PARAMETER_STATES = {"needs_confirmation", "missing", "conflict"}
 DESIGN_REQUIRED_STAGES = {
     "validate_design",
     "glmsingle",
+    "project_func_surface",
     "volume_to_surface",
     "mask_betas",
     "qc_report",
@@ -138,6 +167,29 @@ DEFERRED_DESIGN_POINTERS = (
     "/glm/drop_last_trs",
     "/glm/stimdur",
 )
+
+
+def _with_processing_defaults(data: Mapping[str, Any]) -> Dict[str, Any]:
+    """Normalize legacy configs to the current, history-compatible behavior."""
+    normalized = copy.deepcopy(dict(data))
+    glm = normalized.get("glm")
+    if isinstance(glm, dict):
+        glm.setdefault("mode", "surface_first")
+        glm.setdefault("hemispheres", ["lh", "rh"])
+        glm.setdefault("fallback_model", "typeb_if_typed_missing")
+    surface = normalized.get("surface")
+    if isinstance(surface, dict):
+        surface.setdefault(
+            "functional_projection",
+            {
+                "interpolation": "trilin",
+                "projection_fraction": 0.5,
+                "cortex_only": True,
+                "smooth_before_glm": False,
+            },
+        )
+        surface.setdefault("filename_style", "legacy_underscore")
+    return normalized
 
 
 def _is_within(path: Path, parent: Path) -> bool:
@@ -183,13 +235,13 @@ class PipelineConfig:
             loaded = yaml.safe_load(handle)
         if not isinstance(loaded, dict):
             raise ConfigError("pipeline config must be a YAML mapping")
-        config = cls(loaded, source)
+        config = cls(_with_processing_defaults(loaded), source)
         config.validate_schema()
         return config
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "PipelineConfig":
-        config = cls(copy.deepcopy(dict(data)))
+        config = cls(_with_processing_defaults(data))
         config.validate_schema()
         return config
 
@@ -357,6 +409,17 @@ class PipelineConfig:
         if any(not isinstance(options[name], bool) for name in required_options):
             raise ConfigError("glm.options values must be boolean")
 
+        glm = self.data["glm"]
+        if glm["mode"] not in {"surface_first", "volume_first"}:
+            raise ConfigError("glm.mode must be surface_first or volume_first")
+        if glm["hemispheres"] != ["lh", "rh"]:
+            raise ConfigError(
+                "glm.hemispheres must be ['lh', 'rh'] to preserve legacy "
+                "hemisphere ordering"
+            )
+        if glm["fallback_model"] != "typeb_if_typed_missing":
+            raise ConfigError("glm.fallback_model must be typeb_if_typed_missing")
+
         surface = self.data["surface"]
         if surface["space"] not in {"fsaverage", "fsaverage5"}:
             raise ConfigError("surface.space must be fsaverage or fsaverage5")
@@ -380,6 +443,21 @@ class PipelineConfig:
                 "surface.mask contains an unsupported placeholder"
             ) from error
 
+        projection = surface["functional_projection"]
+        expected_projection = {
+            "interpolation": "trilin",
+            "projection_fraction": 0.5,
+            "cortex_only": True,
+            "smooth_before_glm": False,
+        }
+        if projection != expected_projection:
+            raise ConfigError(
+                "surface.functional_projection must exactly match the historical "
+                f"surface-first settings: {expected_projection}"
+            )
+        if surface["filename_style"] != "legacy_underscore":
+            raise ConfigError("surface.filename_style must be legacy_underscore")
+
         extraction = self.data["beta_extraction"]
         for name in ("stimuli_per_run", "remove_every_n"):
             value = extraction[name]
@@ -394,6 +472,23 @@ class PipelineConfig:
             raise ConfigError(
                 "beta_extraction.start_stim_idx must be a non-negative integer"
             )
+
+        if glm["mode"] == "surface_first":
+            historical_checks = {
+                "glm.stimdur": glm["stimdur"] == 3.0,
+                "glm.options": all(options.values()),
+                "surface.space": surface["space"] == "fsaverage5",
+                "surface.smoothing_fwhm": float(surface["smoothing_fwhm"]) == 4.0,
+            }
+            mismatches = [
+                name for name, matches_history in historical_checks.items()
+                if not matches_history
+            ]
+            if mismatches:
+                raise ConfigError(
+                    "surface_first must match the historical processing parameters; "
+                    "mismatched fields: " + ", ".join(mismatches)
+                )
 
         conversion = self.data["conversion"]
         if conversion["enabled"] is not True:
@@ -581,7 +676,13 @@ class PipelineConfig:
                     f"{label} does not exist or has the wrong type: {expanded}"
                 )
 
-        surface_stages = {"volume_to_surface", "mask_betas", "qc_report", "all"}
+        surface_stages = {
+            "project_func_surface",
+            "volume_to_surface",
+            "mask_betas",
+            "qc_report",
+            "all",
+        }
         if target_stage in surface_stages:
             subject = self.data["selection"]["subjects"][0]
             freesurfer = self.data["freesurfer"]

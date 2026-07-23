@@ -58,88 +58,173 @@ def _file_fingerprint(path: Path) -> str:
 def _stage_input_fingerprint(config: PipelineConfig, stage: str) -> str:
     content_paths: List[Path] = []
     stat_paths: List[Path] = []
+    mode = config.data["glm"]["mode"]
+    outputs = config.data["outputs"]
+    subject = config.data["selection"]["subjects"][0]
+    session = config.data["selection"]["sessions"][0]
+    runs = config.data["selection"]["runs"]
+    hemispheres = config.data["glm"]["hemispheres"]
+    preproc_subject = Path(outputs["preproc_dir"]) / subject
+
     if stage == "preprocess_func":
         slice_timing = config.data["preprocessing"]["slice_timing"]
         if slice_timing["mode"] == "fixed_file":
             content_paths.append(Path(slice_timing["path"]))
     elif stage == "convert_bids":
         content_paths.append(Path(config.data["conversion"]["dcm2bids_config"]))
-    elif stage in {"validate_design", "glmsingle"}:
+    elif stage == "validate_design":
         design_path = config.data["glm"]["design"].get("path")
         if design_path:
             content_paths.append(Path(design_path))
-        subject = config.data["selection"]["subjects"][0]
-        session = config.data["selection"]["sessions"][0]
-        task = config.data["selection"]["tasks"][0]
-        for run in config.data["selection"]["runs"]:
+        for run in runs:
             stat_paths.append(
-                Path(config.data["outputs"]["preproc_dir"])
-                / subject
-                / session
-                / f"run-{run}"
-                / "f_downsampled.nii.gz"
+                preproc_subject / session / f"run-{run}" / "f_downsampled.nii.gz"
             )
-            if stage == "glmsingle":
+    elif stage == "project_func_surface":
+        if mode == "surface_first":
+            for run in runs:
                 stat_paths.append(
-                    Path(config.data["outputs"]["bids_dir"])
-                    / subject
+                    preproc_subject
                     / session
-                    / "func"
-                    / f"{subject}_{session}_task-{task}_run-{run}_bold.json"
+                    / f"run-{run}"
+                    / "f_downsampled.nii.gz"
                 )
-    elif stage == "volume_to_surface":
-        subject = config.data["selection"]["subjects"][0]
-        session = config.data["selection"]["sessions"][0]
-        first_run = config.data["selection"]["runs"][0]
-        outputs = config.data["outputs"]
-        preproc_subject = Path(outputs["preproc_dir"]) / subject
-        content_paths.extend(
-            [
-                Path(outputs["glm_dir"])
-                / subject
-                / session
-                / "TYPED_FITHRF_GLMDENOISE_RR.npy",
+            first_run = runs[0]
+            stat_paths.append(
                 preproc_subject
                 / session
                 / f"run-{first_run}"
-                / "f_downsampled.nii.gz",
-                preproc_subject / session / "run-01" / "f_skip_stc_mc_fm_1vol.nii.gz",
-                preproc_subject / "reg_output" / "register.dof6.dat",
-                preproc_subject
-                / "reg_output"
-                / "register.downsampledfunc.dof6.dat",
-            ]
-        )
+                / "f_skip_stc_mc_fm_1vol.nii.gz"
+            )
+            content_paths.extend(
+                [
+                    preproc_subject / "reg_output" / "register.dof6.dat",
+                    preproc_subject
+                    / "reg_output"
+                    / "register.downsampledfunc.dof6.dat",
+                ]
+            )
+            subjects_dir = Path(config.data["freesurfer"]["subjects_dir"])
+            recon_name = config.data["freesurfer"]["subject_mapping"].get(subject, "")
+            target = config.data["surface"]["space"]
+            for name in (recon_name, target):
+                for hemi in hemispheres:
+                    for surface_name in ("white", "pial", "sphere.reg"):
+                        content_paths.append(
+                            subjects_dir / name / "surf" / f"{hemi}.{surface_name}"
+                        )
+    elif stage == "glmsingle":
+        design_path = config.data["glm"]["design"].get("path")
+        if design_path:
+            content_paths.append(Path(design_path))
+        task = config.data["selection"]["tasks"][0]
+        for run in runs:
+            stat_paths.append(
+                Path(outputs["bids_dir"])
+                / subject
+                / session
+                / "func"
+                / f"{subject}_{session}_task-{task}_run-{run}_bold.json"
+            )
+            if mode == "surface_first":
+                for hemi in hemispheres:
+                    stat_paths.append(
+                        Path(outputs["surface_dir"])
+                        / "functional"
+                        / subject
+                        / session
+                        / f"run-{run}"
+                        / f"{hemi}.func.fs5.nii.gz"
+                    )
+            else:
+                stat_paths.append(
+                    preproc_subject
+                    / session
+                    / f"run-{run}"
+                    / "f_downsampled.nii.gz"
+                )
+    elif stage == "volume_to_surface":
+        if mode == "surface_first":
+            first_run = runs[0]
+            for hemi in hemispheres:
+                glm_root = (
+                    Path(outputs["glm_dir"])
+                    / f"GLMsingle_outputs_{hemi}fs5"
+                    / "full"
+                    / subject
+                    / "func1pt8mm"
+                    / session
+                )
+                stat_paths.extend(
+                    [
+                        glm_root / "TYPED_FITHRF_GLMDENOISE_RR.npy",
+                        glm_root / "TYPEB_FITHRF.npy",
+                        Path(outputs["surface_dir"])
+                        / "functional"
+                        / subject
+                        / session
+                        / f"run-{first_run}"
+                        / f"{hemi}.func.fs5.nii.gz",
+                    ]
+                )
+        else:
+            first_run = runs[0]
+            content_paths.extend(
+                [
+                    Path(outputs["glm_dir"])
+                    / subject
+                    / session
+                    / "TYPED_FITHRF_GLMDENOISE_RR.npy",
+                    preproc_subject
+                    / "reg_output"
+                    / "register.downsampledfunc.dof6.dat",
+                ]
+            )
+            stat_paths.extend(
+                [
+                    preproc_subject
+                    / session
+                    / f"run-{first_run}"
+                    / "f_downsampled.nii.gz",
+                    preproc_subject
+                    / session
+                    / "run-01"
+                    / "f_skip_stc_mc_fm_1vol.nii.gz",
+                    preproc_subject / "reg_output" / "register.dof6.dat",
+                ]
+            )
         subjects_dir = Path(config.data["freesurfer"]["subjects_dir"])
         recon_name = config.data["freesurfer"]["subject_mapping"].get(subject, "")
         target = config.data["surface"]["space"]
-        for name in (recon_name, target):
-            for hemi in ("lh", "rh"):
+        names = (target,) if mode == "surface_first" else (recon_name, target)
+        for name in names:
+            for hemi in hemispheres:
                 for surface_name in ("white", "pial", "sphere.reg"):
                     content_paths.append(
                         subjects_dir / name / "surf" / f"{hemi}.{surface_name}"
                     )
     elif stage == "mask_betas":
-        subject = config.data["selection"]["subjects"][0]
-        session = config.data["selection"]["sessions"][0]
         session_label = session.removeprefix("ses-")
         space = config.data["surface"]["space"]
         suffix = "fs5" if space == "fsaverage5" else "fs"
-        surface_root = (
-            Path(config.data["outputs"]["surface_dir"])
-            / subject
-            / space
-            / "betas_fithrf_GLMdenoise_RR"
-        )
         mask_template = config.data["surface"]["mask"]
-        for hemi in ("lh", "rh"):
-            content_paths.extend(
-                [
-                    surface_root
-                    / f"{hemi}.betas_session{session_label}.{suffix}.sm.nii.gz",
-                    Path(mask_template.format(hemi=hemi)),
-                ]
-            )
+        for hemi in hemispheres:
+            if mode == "surface_first":
+                beta = (
+                    Path(outputs["surface_dir"])
+                    / "full"
+                    / subject
+                    / f"{hemi}.betas_session{session_label}.{suffix}_sm.nii.gz"
+                )
+            else:
+                beta = (
+                    Path(outputs["surface_dir"])
+                    / subject
+                    / space
+                    / "betas_fithrf_GLMdenoise_RR"
+                    / f"{hemi}.betas_session{session_label}.{suffix}.sm.nii.gz"
+                )
+            content_paths.extend([beta, Path(mask_template.format(hemi=hemi))])
 
     payload = [
         f"{path.resolve()}=sha256:{_file_fingerprint(path)}"
@@ -217,6 +302,11 @@ STAGE_TOOL_COMMANDS = {
         "mri_convert",
         "bbregister",
     ),
+    "project_func_surface": (
+        "mri_vol2surf",
+        "mri_binarize",
+        "mri_surf2surf",
+    ),
     "volume_to_surface": (
         "mri_vol2surf",
         "mri_binarize",
@@ -228,6 +318,7 @@ FSL_TOOL_STAGES = {"anat_fieldmap", "preprocess_func"}
 FREESURFER_TOOL_STAGES = {
     "freesurfer_prepare",
     "preprocess_func",
+    "project_func_surface",
     "volume_to_surface",
 }
 

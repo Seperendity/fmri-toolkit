@@ -38,6 +38,7 @@ def test_dry_run_is_ordered_and_target_includes_dependencies(tmp_path: Path):
     assert selected_stages("all") == STAGES
     assert selected_stages("glmsingle", "validate_design") == [
         "validate_design",
+        "project_func_surface",
         "glmsingle",
     ]
 
@@ -368,6 +369,42 @@ def test_downstream_fingerprints_track_glm_and_surface_inputs(tmp_path: Path):
     first_mask = _stage_input_fingerprint(config, "mask_betas")
     surface.write_bytes(b"second-surface")
     assert _stage_input_fingerprint(config, "mask_betas") != first_mask
+
+
+def test_surface_first_fingerprints_track_projected_bold_and_hemisphere_glm(
+    tmp_path: Path,
+):
+    data = minimal_config(tmp_path)
+    data["glm"]["mode"] = "surface_first"
+    config = PipelineConfig.from_dict(data)
+    projected = (
+        Path(data["outputs"]["surface_dir"])
+        / "functional"
+        / "sub-01"
+        / "ses-01"
+        / "run-01"
+        / "lh.func.fs5.nii.gz"
+    )
+    projected.parent.mkdir(parents=True)
+    projected.write_bytes(b"first-projected")
+    first_glm = _stage_input_fingerprint(config, "glmsingle")
+    projected.write_bytes(b"second-projected")
+    assert _stage_input_fingerprint(config, "glmsingle") != first_glm
+
+    typed = (
+        Path(data["outputs"]["glm_dir"])
+        / "GLMsingle_outputs_lhfs5"
+        / "full"
+        / "sub-01"
+        / "func1pt8mm"
+        / "ses-01"
+        / "TYPED_FITHRF_GLMDENOISE_RR.npy"
+    )
+    typed.parent.mkdir(parents=True)
+    typed.write_bytes(b"first-surface-glm")
+    first_finalize = _stage_input_fingerprint(config, "volume_to_surface")
+    typed.write_bytes(b"second-surface-glm")
+    assert _stage_input_fingerprint(config, "volume_to_surface") != first_finalize
 
 
 def test_plan_and_runtime_share_pinned_tool_path(tmp_path: Path):

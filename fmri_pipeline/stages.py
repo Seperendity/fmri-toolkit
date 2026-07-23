@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import html
 import json
+import pickle
 import shutil
 import time
+from collections import Counter
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -85,6 +87,17 @@ def _write_json(path: Path, payload: object) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2, ensure_ascii=False)
+    return path
+
+
+def _save_legacy_object_npy(path: Path, value: object) -> Path:
+    """Write NumPy object metadata with the historical protocol-4 encoding."""
+    array = np.asanyarray(value)
+    with path.open("wb") as handle:
+        np.lib.format.write_array_header_1_0(
+            handle, np.lib.format.header_data_from_array_1_0(array)
+        )
+        pickle.dump(array, handle, protocol=4)
     return path
 
 
@@ -787,6 +800,187 @@ def validate_design(ctx: StageContext) -> List[Path]:
     ]
 
 
+def _processing_mode(ctx: StageContext) -> str:
+    return str(ctx.config.data["glm"]["mode"])
+
+
+def _surface_functional_root(ctx: StageContext) -> Path:
+    return (
+        Path(ctx.outputs["surface_dir"])
+        / "functional"
+        / ctx.subject
+        / ctx.session
+    )
+
+
+def _surface_functional_path(
+    ctx: StageContext, run: str, hemi: str, *, kind: str = "fs5"
+) -> Path:
+    names = {
+        "native": f"{hemi}.func.nativesurface.nii.gz",
+        "fs5": f"{hemi}.func.fs5.nii.gz",
+    }
+    return _surface_functional_root(ctx) / f"run-{run}" / names[kind]
+
+
+def project_func_surface(ctx: StageContext) -> List[Path]:
+    """Project each preprocessed BOLD run before GLM, as in the historical flow."""
+    report_path = Path(ctx.outputs["qc_dir"]) / "functional_surface_projection.json"
+    if _processing_mode(ctx) == "volume_first":
+        return [
+            _write_json(
+                report_path,
+                {"valid": True, "skipped": True, "mode": "volume_first"},
+            )
+        ]
+
+    runs = ctx.config.data["selection"]["runs"]
+    hemispheres = ctx.config.data["glm"]["hemispheres"]
+    projection = ctx.config.data["surface"]["functional_projection"]
+    space = ctx.config.data["surface"]["space"]
+    recon_name = ctx.config.data["freesurfer"]["subject_mapping"][ctx.subject]
+    preproc_subject = Path(ctx.outputs["preproc_dir"]) / ctx.subject
+    registration_dir = preproc_subject / "reg_output"
+    register = registration_dir / "register.downsampledfunc.dof6.dat"
+    native_register = registration_dir / "register.dof6.dat"
+    first_run_dir = preproc_subject / ctx.session / f"run-{runs[0]}"
+    one_volume = first_run_dir / "f_skip_stc_mc_fm_1vol.nii.gz"
+    functional = [
+        preproc_subject / ctx.session / f"run-{run}" / "f_downsampled.nii.gz"
+        for run in runs
+    ]
+    _require(
+        [register, native_register, one_volume, *functional],
+        "project_func_surface inputs",
+    )
+
+    roi_output = _surface_functional_root(ctx) / "ROIs"
+    roi_output.mkdir(parents=True, exist_ok=True)
+    masks: List[Path] = []
+    for hemi in hemispheres:
+        mask = roi_output / f"brain_mask.self.{hemi}.nii.gz"
+        if ctx.overwrite or not mask.exists():
+            ctx.runner.run(
+                [
+                    "mri_vol2surf",
+                    "--mov",
+                    str(one_volume),
+                    "--reg",
+                    str(native_register),
+                    "--trgsubject",
+                    recon_name,
+                    "--interp",
+                    "nearest",
+                    "--projfrac",
+                    "0.5",
+                    "--hemi",
+                    hemi,
+                    "--o",
+                    str(mask),
+                    "--noreshape",
+                    "--cortex",
+                ]
+            )
+            ctx.runner.run(
+                ["mri_binarize", "--i", str(mask), "--min", "0.00001", "--o", str(mask)]
+            )
+        masks.append(mask)
+
+    artifacts: List[Path] = []
+    rows = []
+    for run, volume in zip(runs, functional):
+        run_dir = _surface_functional_root(ctx) / f"run-{run}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        native_paths = {
+            hemi: _surface_functional_path(ctx, run, hemi, kind="native")
+            for hemi in hemispheres
+        }
+        fs5_paths = {
+            hemi: _surface_functional_path(ctx, run, hemi, kind="fs5")
+            for hemi in hemispheres
+        }
+        for hemi in hemispheres:
+            native = native_paths[hemi]
+            if ctx.overwrite or not native.exists():
+                ctx.runner.run(
+                    [
+                        "mri_vol2surf",
+                        "--mov",
+                        str(volume),
+                        "--reg",
+                        str(register),
+                        "--trgsubject",
+                        recon_name,
+                        "--interp",
+                        str(projection["interpolation"]),
+                        "--projfrac",
+                        str(projection["projection_fraction"]),
+                        "--hemi",
+                        hemi,
+                        "--o",
+                        str(native),
+                        "--noreshape",
+                        "--cortex",
+                    ]
+                )
+        for hemi in hemispheres:
+            standard = fs5_paths[hemi]
+            if ctx.overwrite or not standard.exists():
+                ctx.runner.run(
+                    [
+                        "mri_surf2surf",
+                        "--sval",
+                        str(native_paths[hemi]),
+                        "--srcsubject",
+                        recon_name,
+                        "--trgsubject",
+                        space,
+                        "--hemi",
+                        hemi,
+                        "--tval",
+                        str(standard),
+                        "--cortex",
+                    ]
+                )
+        for hemi in hemispheres:
+            image = nib.load(str(fs5_paths[hemi]))
+            expected_timepoints = nib.load(str(volume)).shape[-1]
+            if len(image.shape) != 4 or image.shape[-1] != expected_timepoints:
+                raise ValueError(
+                    f"run-{run} {hemi}: projected shape {image.shape} does not "
+                    f"preserve {expected_timepoints} timepoints"
+                )
+            rows.append(
+                {
+                    "run": run,
+                    "hemisphere": hemi,
+                    "volume": str(volume),
+                    "native": str(native_paths[hemi]),
+                    "fsaverage5": str(fs5_paths[hemi]),
+                    "shape": list(image.shape),
+                }
+            )
+            artifacts.extend([native_paths[hemi], fs5_paths[hemi]])
+
+    _require([*masks, *artifacts], "project_func_surface")
+    report = _write_json(
+        report_path,
+        {
+            "valid": True,
+            "mode": "surface_first",
+            "space": space,
+            "interpolation": projection["interpolation"],
+            "projection_fraction": projection["projection_fraction"],
+            "cortex_only": projection["cortex_only"],
+            "smooth_before_glm": projection["smooth_before_glm"],
+            "hemisphere_order": hemispheres,
+            "brain_masks": [str(path) for path in masks],
+            "runs": rows,
+        },
+    )
+    return [*masks, *artifacts, report]
+
+
 def _glm_functional_paths(ctx: StageContext) -> List[Path]:
     return [
         Path(ctx.outputs["preproc_dir"])
@@ -837,7 +1031,7 @@ def _validate_glm_inputs(
                 issues.append(f"run-{run}: affine differs from the first selected run")
         retained = int(image.shape[3]) - drop
         estimated_bytes += int(np.prod(spatial_shape)) * retained * np.dtype(
-            np.float32
+            np.float64
         ).itemsize
         try:
             metadata = json.loads(_sidecar(bold_path).read_text(encoding="utf-8"))
@@ -874,7 +1068,7 @@ def _validate_glm_inputs(
         "session": ctx.session,
         "runs": rows,
         "drop_last_trs": drop,
-        "estimated_float32_input_gb": estimated_bytes / (1024**3),
+        "estimated_float64_input_gb": estimated_bytes / (1024**3),
         "configured_max_memory_gb": ctx.config.data["execution"]["max_memory_gb"],
         "issues": issues,
     }
@@ -886,7 +1080,193 @@ def _validate_glm_inputs(
     return trs[0], report_path
 
 
+def _surface_glm_output_dir(ctx: StageContext, hemi: str) -> Path:
+    return (
+        Path(ctx.outputs["glm_dir"])
+        / f"GLMsingle_outputs_{hemi}fs5"
+        / "full"
+        / ctx.subject
+        / "func1pt8mm"
+        / ctx.session
+    )
+
+
+def _validate_surface_typed(
+    typed: Path, *, expected_vertices: int, expected_trials: int
+) -> Dict[str, object]:
+    try:
+        payload = np.load(typed, allow_pickle=True).item()
+    except (OSError, ValueError) as error:
+        raise ValueError(f"unreadable GLMsingle surface output: {typed}") from error
+    if not isinstance(payload, dict) or "betasmd" not in payload:
+        raise ValueError(f"betasmd missing from GLMsingle surface output: {typed}")
+    betas = np.asarray(payload["betasmd"])
+    expected = (expected_vertices, 1, 1, expected_trials)
+    if betas.shape != expected:
+        raise ValueError(
+            f"GLMsingle surface beta shape {betas.shape} does not match {expected}"
+        )
+    meanvol = np.asarray(payload.get("meanvol"))
+    if meanvol.shape != expected[:-1]:
+        raise ValueError(
+            f"GLMsingle meanvol shape {meanvol.shape} does not match {expected[:-1]}"
+        )
+    nonfinite = ~np.isfinite(betas).all(axis=-1)
+    if np.any(nonfinite & (meanvol != 0)):
+        raise ValueError(
+            "surface betas contain NaN or Inf at a nonzero-signal vertex"
+        )
+    return {
+        "shape": list(betas.shape),
+        "nonfinite_background_vertices": int(nonfinite.sum()),
+        "finite_vertices": int((~nonfinite).sum()),
+        "output": str(typed),
+        "output_size_bytes": typed.stat().st_size,
+    }
+
+
+def _glmsingle_surface(ctx: StageContext) -> List[Path]:
+    from glmsingle.glmsingle import GLM_single
+
+    config = ctx.config.data["glm"]
+    design_config = config["design"]
+    design_runs, _ = load_design_runs(
+        design_config["path"], design_config["selected_run_indices"]
+    )
+    condition_indices = np.arange(design_runs[0].shape[1])
+    if design_config.get("drop_inactive_conditions", False):
+        design_runs, condition_indices = remove_inactive_conditions(design_runs)
+    trial_counts = [int(np.count_nonzero(design)) for design in design_runs]
+    expected_trials = int(sum(trial_counts))
+    condition_trial_counts = np.sum(
+        np.stack([np.count_nonzero(design, axis=0) for design in design_runs]),
+        axis=0,
+    )
+    runs = ctx.config.data["selection"]["runs"]
+    hemispheres = config["hemispheres"]
+    functional_by_hemi = {
+        hemi: [_surface_functional_path(ctx, run, hemi) for run in runs]
+        for hemi in hemispheres
+    }
+    for hemi, functional in functional_by_hemi.items():
+        validate_design_alignment(
+            design_runs,
+            functional,
+            int(config["drop_last_trs"]),
+            run_labels=runs,
+        )
+    tr, input_report = _validate_glm_inputs(
+        ctx, design_runs, functional_by_hemi[hemispheres[0]]
+    )
+    options = {
+        "wantlibrary": int(bool(config["options"]["wantlibrary"])),
+        "wantglmdenoise": int(bool(config["options"]["wantglmdenoise"])),
+        "wantfracridge": int(bool(config["options"]["wantfracridge"])),
+        "wantfileoutputs": [0, 1, 0, 1],
+        "wantmemoryoutputs": [0, 0, 0, 1],
+    }
+
+    completed: List[Path] = [input_report]
+    hemisphere_reports = []
+    for hemi in hemispheres:
+        functional = functional_by_hemi[hemi]
+        output = _surface_glm_output_dir(ctx, hemi)
+        figures = output / "figures"
+        output.mkdir(parents=True, exist_ok=True)
+        figures.mkdir(parents=True, exist_ok=True)
+        typed = output / "TYPED_FITHRF_GLMDENOISE_RR.npy"
+        condition_path = output / "condition_indices.npy"
+        execution_report = (
+            Path(ctx.outputs["qc_dir"]) / f"glm_execution_{hemi}.json"
+        )
+        recovered = typed.exists() and condition_path.exists() and not ctx.overwrite
+        duration = None
+        if not recovered:
+            data_runs = []
+            drop = int(config["drop_last_trs"])
+            for run, path in zip(runs, functional):
+                data = nib.load(str(path)).get_fdata().squeeze()
+                if data.ndim != 2:
+                    raise ValueError(
+                        f"run-{run} {hemi}: expected (vertices, time), got {data.shape}"
+                    )
+                data = data[..., :-drop] if drop else data
+                if not np.isfinite(data).all():
+                    raise ValueError(
+                        f"run-{run} {hemi}: functional surface contains NaN or Inf"
+                    )
+                data_runs.append(data)
+            started = time.monotonic()
+            model = GLM_single(options)
+            with warnings.catch_warnings():
+                # GetGLM_beta_test_typeA.py globally suppresses warnings.
+                warnings.simplefilter("ignore")
+                model.fit(
+                    design_runs,
+                    data_runs,
+                    float(config["stimdur"]),
+                    tr,
+                    outputdir=str(output),
+                    figuredir=str(figures),
+                )
+            duration = time.monotonic() - started
+            np.save(condition_path, condition_indices)
+            _require([typed, condition_path], f"glmsingle {hemi}")
+
+        first_shape = nib.load(str(functional[0])).shape
+        beta_validation = _validate_surface_typed(
+            typed,
+            expected_vertices=int(first_shape[0]),
+            expected_trials=expected_trials,
+        )
+        hemi_report = {
+            "valid": True,
+            "mode": "surface_first",
+            "hemisphere": hemi,
+            "subject": ctx.subject,
+            "session": ctx.session,
+            "runs": runs,
+            "functional_inputs": [str(path) for path in functional],
+            "functional_input_dtype": "float64 via nibabel.get_fdata()",
+            "functional_smoothed_before_glm": False,
+            "repetition_time": tr,
+            "stimulus_duration": float(config["stimdur"]),
+            "drop_last_trs": int(config["drop_last_trs"]),
+            "retained_condition_columns": int(condition_indices.size),
+            "trials": expected_trials,
+            "trials_per_run": trial_counts,
+            "condition_columns_repeated_across_trials": int(
+                np.count_nonzero(condition_trial_counts > 1)
+            ),
+            "options": options,
+            "duration_seconds": duration,
+            "recovered_existing_output": recovered,
+            "warnings": "ignored to match GetGLM_beta_test_typeA.py",
+            **beta_validation,
+        }
+        _write_json(execution_report, hemi_report)
+        hemisphere_reports.append(hemi_report)
+        completed.extend([typed, condition_path, execution_report])
+
+    summary = _write_json(
+        Path(ctx.outputs["qc_dir"]) / "glm_execution.json",
+        {
+            "valid": True,
+            "mode": "surface_first",
+            "subject": ctx.subject,
+            "session": ctx.session,
+            "hemisphere_order": hemispheres,
+            "hemispheres": hemisphere_reports,
+        },
+    )
+    completed.append(summary)
+    return completed
+
+
 def glmsingle(ctx: StageContext) -> List[Path]:
+    if _processing_mode(ctx) == "surface_first":
+        return _glmsingle_surface(ctx)
+
     from glmsingle.glmsingle import GLM_single
 
     config = ctx.config.data["glm"]
@@ -1005,7 +1385,7 @@ def glmsingle(ctx: StageContext) -> List[Path]:
     started = time.monotonic()
     model = GLM_single(options)
     with warnings.catch_warnings(record=True) as captured:
-        warnings.simplefilter("always")
+        warnings.simplefilter("default")
         model.fit(
             design_runs,
             data_runs,
@@ -1016,18 +1396,153 @@ def glmsingle(ctx: StageContext) -> List[Path]:
         )
     np.save(condition_path, condition_indices)
     _require([typed, condition_path], "glmsingle")
+    warning_counts = Counter(
+        (item.category.__name__, str(item.message)) for item in captured
+    )
     write_execution_report(
         duration_seconds=time.monotonic() - started,
         recovered=False,
         warning_rows=[
-            {"category": item.category.__name__, "message": str(item.message)}
-            for item in captured
+            {"category": category, "message": message, "count": count}
+            for (category, message), count in warning_counts.items()
         ],
     )
     return completed
 
 
+def _legacy_surface_beta_root(ctx: StageContext) -> Path:
+    return Path(ctx.outputs["surface_dir"]) / "full" / ctx.subject
+
+
+def _legacy_surface_beta_path(
+    ctx: StageContext, hemi: str, *, smoothed: bool
+) -> Path:
+    space = ctx.config.data["surface"]["space"]
+    suffix = "fs5" if space == "fsaverage5" else "fs"
+    smoothing = "_sm" if smoothed else ""
+    return (
+        _legacy_surface_beta_root(ctx)
+        / f"{hemi}.betas_session{ctx.session_label}.{suffix}{smoothing}.nii.gz"
+    )
+
+
+def _finalize_surface_glm(ctx: StageContext) -> List[Path]:
+    hemispheres = ctx.config.data["glm"]["hemispheres"]
+    typed = {
+        hemi: _surface_glm_output_dir(ctx, hemi)
+        / "TYPED_FITHRF_GLMDENOISE_RR.npy"
+        for hemi in hemispheres
+    }
+    if all(path.exists() for path in typed.values()):
+        model_name = "TYPED_FITHRF_GLMDENOISE_RR.npy"
+        selected = typed
+    else:
+        model_name = "TYPEB_FITHRF.npy"
+        selected = {
+            hemi: _surface_glm_output_dir(ctx, hemi) / model_name
+            for hemi in hemispheres
+        }
+    _require(list(selected.values()), "surface GLMsingle beta export")
+
+    output_root = _legacy_surface_beta_root(ctx)
+    output_root.mkdir(parents=True, exist_ok=True)
+    first_run = ctx.config.data["selection"]["runs"][0]
+    space = ctx.config.data["surface"]["space"]
+    fwhm = str(float(ctx.config.data["surface"]["smoothing_fwhm"]))
+    artifacts: List[Path] = []
+    rows = []
+    expected_trials = None
+    for hemi in hemispheres:
+        reference_path = _surface_functional_path(ctx, first_run, hemi)
+        reference = nib.load(str(reference_path))
+        payload = np.load(selected[hemi], allow_pickle=True).item()
+        if not isinstance(payload, dict) or "betasmd" not in payload:
+            raise ValueError(f"betasmd missing from {selected[hemi]}")
+        betas = np.asarray(payload["betasmd"])
+        if betas.ndim != 4 or betas.shape[:3] != reference.shape[:3]:
+            raise ValueError(
+                f"{hemi} betas shape {betas.shape} does not match projected "
+                f"surface space {reference.shape[:3]}"
+            )
+        if expected_trials is None:
+            expected_trials = int(betas.shape[-1])
+        elif betas.shape[-1] != expected_trials:
+            raise ValueError("left/right GLMsingle outputs have different trial counts")
+        meanvol = np.asarray(payload.get("meanvol"))
+        nonfinite = ~np.isfinite(betas).all(axis=-1)
+        if meanvol.shape != betas.shape[:-1] or np.any(nonfinite & (meanvol != 0)):
+            raise ValueError(
+                f"{hemi} GLMsingle betas have invalid non-background values"
+            )
+
+        raw = _legacy_surface_beta_path(ctx, hemi, smoothed=False)
+        smooth = _legacy_surface_beta_path(ctx, hemi, smoothed=True)
+        if ctx.overwrite or not raw.exists():
+            # smooth_fs.py creates a fresh NIfTI with only the projected affine.
+            nib.save(nib.Nifti1Image(betas, affine=reference.affine), str(raw))
+        if ctx.overwrite or not smooth.exists():
+            ctx.runner.run(
+                [
+                    "mris_fwhm",
+                    "--s",
+                    space,
+                    "--hemi",
+                    hemi,
+                    "--smooth-only",
+                    "--i",
+                    str(raw),
+                    "--fwhm",
+                    fwhm,
+                    "--o",
+                    str(smooth),
+                    "--cortex",
+                ]
+            )
+        smoothed = _surface_array(smooth)
+        if smoothed.shape[1] != expected_trials or not np.isfinite(smoothed).all():
+            raise ValueError(
+                f"{hemi} smoothed beta output is invalid: {smoothed.shape}"
+            )
+        artifacts.extend([raw, smooth])
+        rows.append(
+            {
+                "hemisphere": hemi,
+                "glm_output": str(selected[hemi]),
+                "reference": str(reference_path),
+                "raw": str(raw),
+                "smoothed": str(smooth),
+                "shape": list(betas.shape),
+                "nonfinite_background_vertices_before_smoothing": int(
+                    nonfinite.sum()
+                ),
+                "finite_after_smoothing": True,
+            }
+        )
+
+    report = _write_json(
+        Path(ctx.outputs["qc_dir"]) / "surface_validation.json",
+        {
+            "valid": True,
+            "mode": "surface_first",
+            "subject": ctx.subject,
+            "session": ctx.session,
+            "space": space,
+            "smoothing_fwhm": float(fwhm),
+            "model_source": model_name,
+            "fallback_applied_to_both_hemispheres": model_name == "TYPEB_FITHRF.npy",
+            "hemisphere_order": hemispheres,
+            "trials": expected_trials,
+            "hemispheres": rows,
+        },
+    )
+    _require([*artifacts, report], "surface beta export and smoothing")
+    return [*artifacts, report]
+
+
 def volume_to_surface(ctx: StageContext) -> List[Path]:
+    if _processing_mode(ctx) == "surface_first":
+        return _finalize_surface_glm(ctx)
+
     glm_file = (
         Path(ctx.outputs["glm_dir"])
         / ctx.subject
@@ -1247,21 +1762,27 @@ def mask_betas(ctx: StageContext) -> List[Path]:
     glm_name = "betas_fithrf_GLMdenoise_RR"
     session_label = ctx.session_label
     space_suffix = "fs5" if space == "fsaverage5" else "fs"
-    surface = Path(ctx.outputs["surface_dir"]) / ctx.subject / space / glm_name
-    arrays = [
-        _surface_array(
+    hemispheres = ctx.config.data["glm"]["hemispheres"]
+    if _processing_mode(ctx) == "surface_first":
+        surface_paths = [
+            _legacy_surface_beta_path(ctx, hemi, smoothed=True)
+            for hemi in hemispheres
+        ]
+    else:
+        surface = Path(ctx.outputs["surface_dir"]) / ctx.subject / space / glm_name
+        surface_paths = [
             surface
             / f"{hemi}.betas_session{session_label}.{space_suffix}.sm.nii.gz"
-        )
-        for hemi in ("lh", "rh")
-    ]
+            for hemi in hemispheres
+        ]
+    arrays = [_surface_array(path) for path in surface_paths]
     data = np.concatenate(arrays, axis=0)
     mask_template = ctx.config.data["surface"]["mask"]
     masks = [
         np.asarray(nib.load(mask_template.format(hemi=hemi)).get_fdata()).squeeze() != 0
-        for hemi in ("lh", "rh")
+        for hemi in hemispheres
     ]
-    for hemi, array, hemi_mask in zip(("lh", "rh"), arrays, masks):
+    for hemi, array, hemi_mask in zip(hemispheres, arrays, masks):
         if hemi_mask.ndim != 1 or hemi_mask.shape[0] != array.shape[0]:
             raise ValueError(
                 f"{hemi} mask shape {hemi_mask.shape} does not match surface "
@@ -1281,7 +1802,9 @@ def mask_betas(ctx: StageContext) -> List[Path]:
         raise ValueError(
             f"trial rule expects {keep.shape[0]} betas but surface data has {data.shape[1]}"
         )
-    masked = data[mask][:, keep]
+    # save_beta_from_fs5.py filters trial columns first, then vertex rows.  The
+    # order also preserves its C-contiguous .npy byte representation.
+    masked = data[:, keep][mask, :]
     # Preserve save_beta_from_fs5.py's data_type='full' hierarchy and names.
     output = Path(ctx.outputs["masked_beta_dir"]) / "full" / ctx.subject / space
     output.mkdir(parents=True, exist_ok=True)
@@ -1296,15 +1819,8 @@ def mask_betas(ctx: StageContext) -> List[Path]:
         "end_stim_idx": start_stim_idx + int(masked.shape[1]) - 1,
         "data_shape": tuple(masked.shape),
         "num_vertices": int(masked.shape[0]),
-        "surface_vertices": int(data.shape[0]),
-        "input_trials": int(data.shape[1]),
-        "runs": ctx.config.data["selection"]["runs"],
-        "stimuli_per_run": int(extraction["stimuli_per_run"]),
-        "remove_every_n": int(extraction["remove_every_n"]),
-        "removed_trial_indices": np.flatnonzero(~keep),
-        "space": space,
     }
-    np.save(metadata_path, metadata)
+    _save_legacy_object_npy(metadata_path, metadata)
     return [beta_path, metadata_path]
 
 
@@ -1358,6 +1874,7 @@ STAGE_FUNCTIONS: Dict[str, Callable[[StageContext], List[Path]]] = {
     "freesurfer_prepare": freesurfer_prepare,
     "preprocess_func": preprocess_func,
     "validate_design": validate_design,
+    "project_func_surface": project_func_surface,
     "glmsingle": glmsingle,
     "volume_to_surface": volume_to_surface,
     "mask_betas": mask_betas,
@@ -1385,8 +1902,15 @@ STAGE_CONFIG_SECTIONS: Dict[str, Sequence[str]] = {
         "freesurfer",
     ),
     "validate_design": ("outputs", "selection", "glm"),
-    "glmsingle": ("outputs", "selection", "glm"),
-    "volume_to_surface": ("outputs", "selection", "freesurfer", "surface"),
-    "mask_betas": ("outputs", "selection", "surface", "beta_extraction"),
+    "project_func_surface": (
+        "outputs",
+        "selection",
+        "glm",
+        "freesurfer",
+        "surface",
+    ),
+    "glmsingle": ("outputs", "selection", "glm", "surface"),
+    "volume_to_surface": ("outputs", "selection", "glm", "freesurfer", "surface"),
+    "mask_betas": ("outputs", "selection", "glm", "surface", "beta_extraction"),
     "qc_report": ("outputs", "selection"),
 }

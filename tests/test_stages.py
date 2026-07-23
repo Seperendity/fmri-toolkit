@@ -15,6 +15,7 @@ from fmri_pipeline.stages import (
     glmsingle,
     mask_betas,
     preprocess_func,
+    project_func_surface,
     volume_to_surface,
 )
 from test_config import minimal_config
@@ -377,6 +378,242 @@ def test_preprocess_later_session_requires_ses01_shared_registration(
         )
 
 
+def test_project_func_surface_omits_unused_smoothed_files(tmp_path: Path):
+    data = minimal_config(tmp_path)
+    data["glm"]["mode"] = "surface_first"
+    preproc_subject = Path(data["outputs"]["preproc_dir"]) / "sub-01"
+    run_dir = preproc_subject / "ses-01" / "run-01"
+    run_dir.mkdir(parents=True)
+    functional = run_dir / "f_downsampled.nii.gz"
+    one_volume = run_dir / "f_skip_stc_mc_fm_1vol.nii.gz"
+    nib.save(
+        nib.Nifti1Image(np.ones((2, 2, 2, 7), dtype=np.float32), np.eye(4)),
+        functional,
+    )
+    nib.save(
+        nib.Nifti1Image(np.ones((2, 2, 2, 1), dtype=np.float32), np.eye(4)),
+        one_volume,
+    )
+    registration = preproc_subject / "reg_output"
+    registration.mkdir()
+    for name in ("register.dof6.dat", "register.downsampledfunc.dof6.dat"):
+        (registration / name).write_text("registration", encoding="utf-8")
+
+    class Runner:
+        def __init__(self):
+            self.calls = []
+
+        def run(self, command):
+            command = [str(value) for value in command]
+            self.calls.append(command)
+            if command[0] == "mri_binarize":
+                return
+            output_flag = "--tval" if "--tval" in command else "--o"
+            output = Path(command[command.index(output_flag) + 1])
+            if command[0] == "mri_vol2surf":
+                source = Path(command[command.index("--mov") + 1])
+            else:
+                source = Path(command[command.index("--i") + 1]) if "--i" in command else Path(command[command.index("--sval") + 1])
+            timepoints = nib.load(str(source)).shape[-1]
+            nib.save(
+                nib.Nifti1Image(
+                    np.ones((4, 1, 1, timepoints), dtype=np.float32), np.eye(4)
+                ),
+                output,
+            )
+
+    runner = Runner()
+    outputs = project_func_surface(
+        StageContext(PipelineConfig.from_dict(data), runner, None, "surface-project")
+    )
+
+    commands = [command[0] for command in runner.calls]
+    assert commands == [
+        "mri_vol2surf",
+        "mri_binarize",
+        "mri_vol2surf",
+        "mri_binarize",
+        "mri_vol2surf",
+        "mri_vol2surf",
+        "mri_surf2surf",
+        "mri_surf2surf",
+    ]
+    fs5 = (
+        Path(data["outputs"]["surface_dir"])
+        / "functional"
+        / "sub-01"
+        / "ses-01"
+        / "run-01"
+        / "lh.func.fs5.nii.gz"
+    )
+    assert fs5 in outputs
+    assert nib.load(str(fs5)).shape == (4, 1, 1, 7)
+    assert not any(path.name.endswith("fs5_sm.nii.gz") for path in outputs)
+    assert not any(command[0] == "mris_fwhm" for command in runner.calls)
+    vol_command = next(
+        command
+        for command in runner.calls
+        if command[0] == "mri_vol2surf" and str(functional) in command
+    )
+    assert vol_command[vol_command.index("--interp") + 1] == "trilin"
+    assert vol_command[vol_command.index("--projfrac") + 1] == "0.5"
+    assert "--noreshape" in vol_command and "--cortex" in vol_command
+
+
+def test_surface_first_glmsingle_runs_lh_then_rh_on_unsmoothed_float64(
+    tmp_path: Path, monkeypatch
+):
+    data = minimal_config(tmp_path)
+    data["glm"]["mode"] = "surface_first"
+    design = np.zeros((1, 1, 5, 4), dtype=np.float32)
+    design[0, 0, 1, 1] = 1
+    design[0, 0, 3, 3] = 1
+    design_path = tmp_path / "design.npy"
+    np.save(design_path, design)
+    data["glm"]["design"] = {
+        "provider": "external_npy",
+        "path": str(design_path),
+        "selected_run_indices": [0],
+        "drop_inactive_conditions": False,
+    }
+    surface_run = (
+        Path(data["outputs"]["surface_dir"])
+        / "functional"
+        / "sub-01"
+        / "ses-01"
+        / "run-01"
+    )
+    surface_run.mkdir(parents=True)
+    for offset, hemi in enumerate(("lh", "rh")):
+        nib.save(
+            nib.Nifti1Image(
+                np.full((4, 1, 1, 7), 1 + offset, dtype=np.float32), np.eye(4)
+            ),
+            surface_run / f"{hemi}.func.fs5.nii.gz",
+        )
+
+    func = Path(data["outputs"]["bids_dir"]) / "sub-01" / "ses-01" / "func"
+    func.mkdir(parents=True)
+    bold = func / "sub-01_ses-01_task-visual_run-01_bold.nii.gz"
+    nib.save(nib.Nifti1Image(np.zeros((2, 2, 2, 7)), np.eye(4)), bold)
+    bold.with_name("sub-01_ses-01_task-visual_run-01_bold.json").write_text(
+        json.dumps({"RepetitionTime": 1.5}), encoding="utf-8"
+    )
+    calls = []
+
+    class FakeGLMSingle:
+        def __init__(self, options):
+            self.options = options
+
+        def fit(self, designs, runs, stimdur, tr, *, outputdir, figuredir):
+            calls.append(
+                {
+                    "outputdir": outputdir,
+                    "shapes": [run.shape for run in runs],
+                    "dtypes": [run.dtype for run in runs],
+                    "means": [float(run.mean()) for run in runs],
+                    "options": self.options,
+                }
+            )
+            np.save(
+                Path(outputdir) / "TYPED_FITHRF_GLMDENOISE_RR.npy",
+                {
+                    "betasmd": np.zeros((4, 1, 1, 2), dtype=np.float32),
+                    "meanvol": np.ones((4, 1, 1), dtype=np.float32),
+                },
+            )
+
+    package = types.ModuleType("glmsingle")
+    module = types.ModuleType("glmsingle.glmsingle")
+    module.GLM_single = FakeGLMSingle
+    monkeypatch.setitem(sys.modules, "glmsingle", package)
+    monkeypatch.setitem(sys.modules, "glmsingle.glmsingle", module)
+
+    outputs = glmsingle(
+        StageContext(PipelineConfig.from_dict(data), None, None, "surface-glm")
+    )
+
+    assert len(calls) == 2
+    assert [Path(call["outputdir"]).parents[3].name for call in calls] == [
+        "GLMsingle_outputs_lhfs5",
+        "GLMsingle_outputs_rhfs5",
+    ]
+    assert [call["shapes"] for call in calls] == [[(4, 5)], [(4, 5)]]
+    assert all(call["dtypes"] == [np.dtype("float64")] for call in calls)
+    assert [call["means"] for call in calls] == [[1.0], [2.0]]
+    assert all(call["options"]["wantfileoutputs"] == [0, 1, 0, 1] for call in calls)
+    assert sum(path.name == "TYPED_FITHRF_GLMDENOISE_RR.npy" for path in outputs) == 2
+
+
+def test_surface_first_finalize_uses_both_typeb_files_if_one_typed_is_missing(
+    tmp_path: Path,
+):
+    data = minimal_config(tmp_path)
+    data["glm"]["mode"] = "surface_first"
+    surface_run = (
+        Path(data["outputs"]["surface_dir"])
+        / "functional"
+        / "sub-01"
+        / "ses-01"
+        / "run-01"
+    )
+    surface_run.mkdir(parents=True)
+    for hemi in ("lh", "rh"):
+        nib.save(
+            nib.Nifti1Image(np.ones((4, 1, 1, 7), dtype=np.float32), np.eye(4)),
+            surface_run / f"{hemi}.func.fs5.nii.gz",
+        )
+    for hemi, value in (("lh", 11.0), ("rh", 22.0)):
+        root = (
+            Path(data["outputs"]["glm_dir"])
+            / f"GLMsingle_outputs_{hemi}fs5"
+            / "full"
+            / "sub-01"
+            / "func1pt8mm"
+            / "ses-01"
+        )
+        root.mkdir(parents=True)
+        payload = {
+            "betasmd": np.full((4, 1, 1, 6), value, dtype=np.float32),
+            "meanvol": np.ones((4, 1, 1), dtype=np.float32),
+        }
+        np.save(root / "TYPEB_FITHRF.npy", payload)
+        if hemi == "lh":
+            typed = dict(payload)
+            typed["betasmd"] = np.full((4, 1, 1, 6), 99, dtype=np.float32)
+            np.save(root / "TYPED_FITHRF_GLMDENOISE_RR.npy", typed)
+
+    class Runner:
+        def __init__(self):
+            self.calls = []
+
+        def run(self, command):
+            command = [str(value) for value in command]
+            self.calls.append(command)
+            source = Path(command[command.index("--i") + 1])
+            output = Path(command[command.index("--o") + 1])
+            nib.save(nib.load(str(source)), output)
+
+    runner = Runner()
+    outputs = volume_to_surface(
+        StageContext(PipelineConfig.from_dict(data), runner, None, "surface-finalize")
+    )
+
+    output_root = Path(data["outputs"]["surface_dir"]) / "full" / "sub-01"
+    lh = output_root / "lh.betas_session01.fs5.nii.gz"
+    rh_sm = output_root / "rh.betas_session01.fs5_sm.nii.gz"
+    assert np.allclose(nib.load(str(lh)).get_fdata(), 11)
+    assert np.allclose(nib.load(str(rh_sm)).get_fdata(), 22)
+    assert len(runner.calls) == 2
+    assert all(call[call.index("--fwhm") + 1] == "4.0" for call in runner.calls)
+    assert lh in outputs and rh_sm in outputs
+    report = json.loads(
+        (Path(data["outputs"]["qc_dir"]) / "surface_validation.json").read_text()
+    )
+    assert report["model_source"] == "TYPEB_FITHRF.npy"
+    assert report["fallback_applied_to_both_hemispheres"] is True
+
+
 def test_volume_to_surface_overwrite_rebuilds_all_outputs_and_masks(
     tmp_path: Path,
 ):
@@ -485,8 +722,12 @@ def test_volume_to_surface_overwrite_rebuilds_all_outputs_and_masks(
         assert np.allclose(nib.load(smooth).get_fdata(), 1)
 
 
-def test_mask_betas_preserves_legacy_full_output_layout(tmp_path: Path):
+@pytest.mark.parametrize("mode", ["volume_first", "surface_first"])
+def test_mask_betas_preserves_legacy_full_output_layout(
+    tmp_path: Path, mode: str
+):
     data = minimal_config(tmp_path)
+    data["glm"]["mode"] = mode
     data["selection"]["runs"] = ["01", "02"]
     data["glm"]["design"]["selected_run_indices"] = [0, 1]
     data["beta_extraction"] = {
@@ -504,18 +745,23 @@ def test_mask_betas_preserves_legacy_full_output_layout(tmp_path: Path):
             mask_root / f"{hemi}.mgz",
         )
 
-    surface = (
-        Path(data["outputs"]["surface_dir"])
-        / "sub-01"
-        / "fsaverage5"
-        / "betas_fithrf_GLMdenoise_RR"
-    )
+    if mode == "surface_first":
+        surface = Path(data["outputs"]["surface_dir"]) / "full" / "sub-01"
+        filename = "{hemi}.betas_session01.fs5_sm.nii.gz"
+    else:
+        surface = (
+            Path(data["outputs"]["surface_dir"])
+            / "sub-01"
+            / "fsaverage5"
+            / "betas_fithrf_GLMdenoise_RR"
+        )
+        filename = "{hemi}.betas_session01.fs5.sm.nii.gz"
     surface.mkdir(parents=True)
     for offset, hemi in enumerate(("lh", "rh")):
         values = np.arange(24, dtype=np.float32).reshape(4, 6) + offset * 100
         nib.save(
             nib.Nifti1Image(values[:, None, None, :], np.eye(4)),
-            surface / f"{hemi}.betas_session01.fs5.sm.nii.gz",
+            surface / filename.format(hemi=hemi),
         )
 
     config = PipelineConfig.from_dict(data)
@@ -523,10 +769,24 @@ def test_mask_betas_preserves_legacy_full_output_layout(tmp_path: Path):
     expected = Path(data["outputs"]["masked_beta_dir"]) / "full" / "sub-01" / "fsaverage5"
     assert beta_path == expected / "session01_betas.npy"
     assert metadata_path == expected / "session01_metadata.npy"
-    assert np.load(beta_path).shape == (4, 4)
+    beta = np.load(beta_path)
+    assert beta.shape == (4, 4)
+    assert beta.flags.c_contiguous is True
     metadata = np.load(metadata_path, allow_pickle=True).item()
     assert metadata["session"] == "01"
     assert metadata["num_stimuli"] == 4
     assert metadata["start_stim_idx"] == 10
     assert metadata["end_stim_idx"] == 13
     assert metadata["data_shape"] == (4, 4)
+    assert set(metadata) == {
+        "session",
+        "num_stimuli",
+        "start_stim_idx",
+        "end_stim_idx",
+        "data_shape",
+        "num_vertices",
+    }
+    with metadata_path.open("rb") as handle:
+        assert np.lib.format.read_magic(handle) == (1, 0)
+        np.lib.format.read_array_header_1_0(handle)
+        assert handle.read(2) == b"\x80\x04"

@@ -54,6 +54,7 @@ def minimal_config(tmp_path: Path):
             "output_voxel_size": [2, 2, 2],
         },
         "glm": {
+            "mode": "volume_first",
             "design": {
                 "path": "/design.npy",
                 "selected_run_indices": [0],
@@ -122,6 +123,38 @@ def test_scientific_parameters_are_strictly_validated(tmp_path, mutate, message)
     data = minimal_config(tmp_path)
     mutate(data)
     with pytest.raises(ConfigError, match=message):
+        PipelineConfig.from_dict(data)
+
+
+def test_surface_first_is_default_for_configs_without_a_mode(tmp_path):
+    data = minimal_config(tmp_path)
+    data["glm"].pop("mode")
+
+    config = PipelineConfig.from_dict(data)
+
+    assert config.data["glm"]["mode"] == "surface_first"
+    assert config.data["glm"]["hemispheres"] == ["lh", "rh"]
+    assert config.data["glm"]["fallback_model"] == "typeb_if_typed_missing"
+    assert config.data["surface"]["functional_projection"] == {
+        "interpolation": "trilin",
+        "projection_fraction": 0.5,
+        "cortex_only": True,
+        "smooth_before_glm": False,
+    }
+    assert config.data["surface"]["filename_style"] == "legacy_underscore"
+
+
+def test_surface_first_historical_parameters_are_strict(tmp_path):
+    data = minimal_config(tmp_path)
+    data["glm"]["mode"] = "surface_first"
+    data["surface"]["functional_projection"] = {
+        "interpolation": "nearest",
+        "projection_fraction": 0.5,
+        "cortex_only": True,
+        "smooth_before_glm": False,
+    }
+
+    with pytest.raises(ConfigError, match="historical surface-first settings"):
         PipelineConfig.from_dict(data)
 
 

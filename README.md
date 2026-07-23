@@ -24,17 +24,23 @@
 
 ```mermaid
 flowchart LR
-    dicom["DICOM"] --> bids["BIDS 转换"]
-    bids --> bids_qc{"BIDS 验证与审计"}
-    bids_qc --> anat["T1 / 场图预处理"]
-    anat --> func["功能预处理<br/>时序、运动、畸变校正与 2 mm 重采样"]
-    func --> design_qc{"设计验证<br/>run、TR 与设计行对齐"}
-    design_qc --> glm["GLMsingle<br/>体积空间 beta"]
-    glm --> native["native surface"]
-    native --> fsaverage["fsaverage5"]
-    fsaverage --> smooth["4 mm FWHM smoothing"]
-    smooth --> mask["ROI mask 与 trial 筛选"]
-    mask --> output["masked beta 与 metadata"]
+    dicom["DICOM"] --> config["发现数据、生成并确认配置"]
+    config --> bids["BIDS 转换、验证与审计"]
+    bids --> anat["T1 与场图预处理"]
+    anat --> fs["FreeSurfer 准备"]
+    fs --> preproc["功能预处理<br/>时序、运动、畸变校正与 2 mm 重采样"]
+    preproc --> design_qc{"设计、run 与 TR 对齐"}
+    design_qc --> native["每个 run 投影到<br/>LH/RH native surface"]
+    native --> fs5bold["mri_surf2surf<br/>未平滑 fsaverage5 BOLD"]
+    fs5bold --> lhglm["LH GLMsingle"]
+    fs5bold --> rhglm["RH GLMsingle"]
+    lhglm --> lhbeta["LH single-trial beta"]
+    rhglm --> rhbeta["RH single-trial beta"]
+    lhbeta --> smooth["各半球 4 mm FWHM"]
+    rhbeta --> smooth
+    smooth --> merge["LH 后 RH 拼接"] --> trials["每 run 删除按键 trial"]
+    trials --> mask["nsdgeneral mask"] --> output["masked beta 与 metadata"]
+    output --> qc["汇总 QC"]
 ```
 
 推荐使用 multi-session batch。每个 session 保留独立配置、日志、状态和 QC；同一
@@ -226,12 +232,62 @@ fmri-agent run-batch \
 
 ### 6. 执行 GLM 到 masked beta
 
-`validate_design` 是进入 GLM 的 QC 门。需要先确认各 run 的功能像时间点数减去
-`drop_last_trs` 后与设计矩阵行数一致，再运行计算量较大的 GLMsingle。
+默认模式是 `surface_first`，复现历史脚本的有效计算路径：
+`volume_to_fs_ours_funcdata.py -> GetGLM_beta_test_typeA.py -> smooth_fs.py -> save_beta_from_fs5.py`。
+它先把每个 run 的预处理 BOLD 投影到 fsaverage5，再对 LH、RH 分别运行
+GLMsingle。GLM 使用未平滑的 `*.func.fs5.nii.gz`，不生成也不使用功能数据的
+4 mm 平滑副本。beta 估计完成后才进行 4 mm 平滑、左右半球拼接、删除按键 trial，
+最后应用 `nsdgeneral` mask。也就是说，`surface.smoothing_fwhm` 只控制 GLM 后的
+beta 平滑。
 
-#### 只运行 GLMsingle
+关键配置如下。旧配置没有 `glm.mode` 时，加载后也会规范化为 `surface_first`：
 
-逐阶段验证或只需要体积空间 beta 时，先单独完成 `validate_design`，再执行：
+```yaml
+glm:
+  mode: surface_first
+  hemispheres: [lh, rh]                # 固定 LH 后 RH
+  fallback_model: typeb_if_typed_missing
+  stimdur: 3.0
+  drop_last_trs: 2
+  options:
+    wantlibrary: true
+    wantglmdenoise: true
+    wantfracridge: true
+surface:
+  space: fsaverage5
+  smoothing_fwhm: 4.0
+  functional_projection:
+    interpolation: trilin
+    projection_fraction: 0.5
+    cortex_only: true
+    smooth_before_glm: false
+  filename_style: legacy_underscore
+```
+
+#### 分步运行：先投影功能数据
+
+```bash
+fmri-agent resume \
+  --config <SESSION_WORKDIR>/pipeline.yaml \
+  --from-stage project_func_surface \
+  --stage project_func_surface \
+  --run-id <PIPELINE_RUN_ID>
+```
+
+该阶段对每个 run 执行原脚本相同的 `mri_vol2surf`（`trilin`、
+`projfrac=0.5`、`--noreshape --cortex`）和 `mri_surf2surf`，主要输出为：
+
+```text
+<SURFACE_DIR>/functional/<SUBJECT>/<SESSION>/run-XX/
+├── lh.func.nativesurface.nii.gz
+├── rh.func.nativesurface.nii.gz
+├── lh.func.fs5.nii.gz          # LH GLM 输入
+└── rh.func.fs5.nii.gz          # RH GLM 输入
+```
+
+#### 分步运行：只运行 GLMsingle
+
+确认功能投影阶段通过后执行：
 
 ```bash
 fmri-agent resume \
@@ -241,70 +297,45 @@ fmri-agent resume \
   --run-id <PIPELINE_RUN_ID>
 ```
 
-该命令只执行 `glmsingle`，不会重做预处理，也不会继续执行
-`volume_to_surface` 或 `mask_betas`。`fmri-agent` 等价于
-`python -m fmri_pipeline.cli`。
+该命令按 `lh -> rh` 顺序运行两个独立 GLMsingle fit，不执行后续 beta 导出、平滑和
+masking。每个 surface 文件通过 `nibabel.get_fdata()` 以 float64 加载，`squeeze()`
+为 `(vertices, time)`，再从末尾删除 `glm.drop_last_trs`。TR 从 BOLD JSON 的
+`RepetitionTime` 读取并要求为历史值 1.5 秒。
 
-命令行关键参数：
+GLMsingle 参数与原脚本一致：
 
-| 参数 | 作用 |
-|---|---|
-| `--config` | 当前 session 的已确认 `pipeline.yaml` |
-| `--from-stage glmsingle` | 从 GLMsingle 开始，不重新调度已经通过的设计验证和预处理 |
-| `--stage glmsingle` | 以 GLMsingle 为终点，阻止流程自动进入表面投射 |
-| `--run-id` | 将 GLM 任务记录到已有 pipeline run；不是影像的 `run-XX` |
-| `--auto-runs` | 可选，从已有 `run-XX/f_downsampled.nii.gz` 自动选择 run；受控复现时通常使用 YAML 中明确确认的 run，不添加此参数 |
-| `--force glmsingle` | 强制重算 GLMsingle；常规首次运行或续跑不要添加 |
-
-GLMsingle 使用的主要科学参数位于 `pipeline.yaml`：
-
-| 配置 | 作用 |
+| 配置 | 历史行为 |
 |---|---|
 | `glm.design.path` | session 设计矩阵 `.npy` |
 | `glm.design.selected_run_indices` | BIDS run 到设计矩阵 run 轴的映射 |
-| `glm.drop_last_trs` | 从每个功能 run 末尾移除、但不进入 GLM 的 TR 数 |
-| `glm.stimdur` | 每个刺激事件的持续时间，单位为秒 |
-| `glm.options.wantlibrary` | 启用候选 HRF library |
-| `glm.options.wantglmdenoise` | 启用 GLMdenoise |
-| `glm.options.wantfracridge` | 启用 fractional ridge regression |
+| `glm.stimdur` | 3.0 秒 |
+| `glm.drop_last_trs` | 每个 run 末尾删除 2 个 TR |
+| `wantlibrary` | `1`，启用候选 HRF library |
+| `wantglmdenoise` | `1`，启用 GLMdenoise |
+| `wantfracridge` | `1`，启用 fractional ridge regression |
+| `wantfileoutputs` | `[0, 1, 0, 1]` |
+| `wantmemoryoutputs` | `[0, 0, 0, 1]` |
 
-TR 从每个 BOLD sidecar 的 `RepetitionTime` 读取；所选 run 必须具有相同 TR。
-运行前还会检查所有功能像的空间形状、affine、有限值和设计对齐。完成后查看：
+输出分别位于：
 
 ```text
-<SESSION_WORKDIR>/qc/glm_input_validation.json
-<SESSION_WORKDIR>/qc/glm_execution.json
-<GLM_DIR>/<SUBJECT>/<SESSION>/TYPED_FITHRF_GLMDENOISE_RR.npy
+<GLM_DIR>/GLMsingle_outputs_lhfs5/full/<SUBJECT>/func1pt8mm/<SESSION>/
+<GLM_DIR>/GLMsingle_outputs_rhfs5/full/<SUBJECT>/func1pt8mm/<SESSION>/
 ```
 
-`TYPED_FITHRF_GLMDENOISE_RR.npy` 中 `betasmd` 的形状为
-`(X, Y, Z, N_trials)`。例如 `(90, 108, 128, 420)` 表示：
+其中 `TYPED_FITHRF_GLMDENOISE_RR.npy` 的 `betasmd` 形状通常为
+`(10242, 1, 1, N_trials)`。例如 `(10242, 1, 1, 420)` 中：
 
 | 维度 | 含义 |
 |---|---|
-| `90` | 2 mm 体积空间 X 方向的体素数 |
-| `108` | 2 mm 体积空间 Y 方向的体素数 |
-| `128` | 2 mm 体积空间 Z 方向的体素数 |
-| `420` | 按 run 顺序拼接的单 trial beta 数；例如 4 个 run × 每 run 105 个 trial |
+| `10242` | fsaverage5 单侧半球的顶点数 |
+| 第一个 `1` | FreeSurfer surface NIfTI 的占位 Y 维 |
+| 第二个 `1` | FreeSurfer surface NIfTI 的占位 Z 维 |
+| `420` | 按 run 顺序拼接的 single-trial beta 数，4 run × 105 trial |
 
-第四维不是时间点数，也不是设计矩阵条件列数。GLMsingle 为每次 trial 单独估计
-一张三维 beta 图；同一条件重复出现时仍产生多个 beta，因此 416 个条件列可以对应
-420 个 trial beta。
+第四维不是 BOLD 时间点数，也不是条件列数；每次 trial 都有一个独立 beta。
 
 #### 运行完整 GLM 到 masked beta
-
-多个 session：
-
-```bash
-fmri-agent run-glm-sessions \
-  --batch <SUBJECT_WORKDIR>/batch.yaml \
-  --subject sub-03 \
-  --sessions 07,09,10,14,22,23,29,36,41
-```
-
-`--sessions` 使用逗号分隔。命令自动发现每个 session 已完成的 run，并依次执行
-`validate_design -> glmsingle -> volume_to_surface -> mask_betas`。metadata 的
-`start_stim_idx/end_stim_idx` 在本次指定的 session 集合内连续累计。
 
 单个 session：
 
@@ -316,8 +347,44 @@ fmri-agent run \
   --auto-runs
 ```
 
-`--auto-runs` 从 `<preproc_dir>/<subject>/<session>/run-XX/f_downsampled.nii.gz`
-发现已完成 run，并同步校验 BIDS sidecar 与设计矩阵。
+实际阶段链为：
+
+```text
+validate_design
+-> project_func_surface
+-> glmsingle                 # LH 和 RH 分别拟合
+-> volume_to_surface         # surface-first 下负责导出 beta 和 4 mm 平滑
+-> mask_betas                # LH 后 RH、trial 删除、nsdgeneral mask
+```
+
+`volume_to_surface` 名称为兼容既有 CLI 保留；在默认 surface-first 模式下，它不会再把
+体积 beta 投射到表面。它优先使用两侧 Type-D；只要任一侧 Type-D 缺失，就与历史
+`smooth_fs.py` 一样让两侧共同回退到 Type-B。输出文件名也保持历史下划线形式：
+
+```text
+<SURFACE_DIR>/full/<SUBJECT>/lh.betas_sessionXX.fs5.nii.gz
+<SURFACE_DIR>/full/<SUBJECT>/rh.betas_sessionXX.fs5.nii.gz
+<SURFACE_DIR>/full/<SUBJECT>/lh.betas_sessionXX.fs5_sm.nii.gz
+<SURFACE_DIR>/full/<SUBJECT>/rh.betas_sessionXX.fs5_sm.nii.gz
+<MASKED_BETA_DIR>/full/<SUBJECT>/fsaverage5/sessionXX_betas.npy
+<MASKED_BETA_DIR>/full/<SUBJECT>/fsaverage5/sessionXX_metadata.npy
+```
+
+多个 session：
+
+```bash
+fmri-agent run-glm-sessions \
+  --batch <SUBJECT_WORKDIR>/batch.yaml \
+  --subject sub-03 \
+  --sessions 07,09,10,14,22,23,29,36,41
+```
+
+该命令自动发现已完成 run，并按上述完整阶段链逐个 session 运行；metadata 的
+`start_stim_idx/end_stim_idx` 在指定 session 集合内连续累计。
+
+如需保留之前的体积 GLM 路径，必须在 YAML 中显式设置 `glm.mode: volume_first`。
+此模式生成 `(X, Y, Z, N_trials)`（例如 `(90, 108, 128, 420)`）体积 beta，再投射
+beta 到表面；它作为兼容模式保留，但不是默认模式，也不是历史 masked beta 的生成路径。
 
 ## 单 session 规划
 

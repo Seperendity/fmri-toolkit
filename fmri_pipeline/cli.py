@@ -239,14 +239,19 @@ def _config_with_auto_runs(config: PipelineConfig) -> PipelineConfig:
 
 def _validate_auto_runs_request(args: argparse.Namespace) -> None:
     if args.stage not in {
+        "project_func_surface",
         "glmsingle",
         "volume_to_surface",
         "mask_betas",
         "qc_report",
-    } or args.from_stage not in {"validate_design", "glmsingle"}:
+    } or args.from_stage not in {
+        "validate_design",
+        "project_func_surface",
+        "glmsingle",
+    }:
         raise ValueError(
-            "--auto-runs requires --from-stage validate_design or glmsingle and "
-            "--stage glmsingle, volume_to_surface, mask_betas, or qc_report"
+            "--auto-runs requires a design/surface/GLM start stage and a "
+            "project_func_surface through qc_report target stage"
         )
 
 
@@ -547,7 +552,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     glm_sessions.add_argument(
         "--force",
-        choices=("validate_design", "glmsingle", "volume_to_surface", "mask_betas"),
+        choices=(
+            "validate_design",
+            "project_func_surface",
+            "glmsingle",
+            "volume_to_surface",
+            "mask_betas",
+        ),
     )
     glm_sessions.add_argument("--continue-on-error", action="store_true")
     glm_sessions.set_defaults(handler=_run_glm_sessions)

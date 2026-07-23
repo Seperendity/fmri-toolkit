@@ -403,6 +403,9 @@ def build_sample_plan(
             "output_voxel_size": [2.0, 2.0, 2.0],
         },
         "glm": {
+            "mode": "surface_first",
+            "hemispheres": ["lh", "rh"],
+            "fallback_model": "typeb_if_typed_missing",
             "design": {
                 "provider": "external_npy" if design_file is not None else "pending",
                 "path": str(design_file) if design_file is not None else None,
@@ -429,6 +432,13 @@ def build_sample_plan(
             "space": "fsaverage5",
             "smoothing_fwhm": 4.0,
             "mask": "/usr/local/freesurfer/subjects/fsaverage5/label/{hemi}.nsdgeneral.mgz",
+            "functional_projection": {
+                "interpolation": "trilin",
+                "projection_fraction": 0.5,
+                "cortex_only": True,
+                "smooth_before_glm": False,
+            },
+            "filename_style": "legacy_underscore",
         },
         "beta_extraction": {
             "stimuli_per_run": 105,
