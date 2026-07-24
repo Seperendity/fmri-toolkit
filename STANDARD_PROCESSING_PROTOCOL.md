@@ -92,9 +92,10 @@ session 复用它的 T1 和结构像派生物，但场图与功能数据仍按 s
 /usr/local/freesurfer/bin
 ```
 
-单 run 建议 64 GB RAM 和至少 20 GB 可用磁盘。`execution.max_cpus` 与
-`max_memory_gb` 当前是声明和合法性检查，不替代调度器或容器资源限制。批量执行
-默认串行；不要恢复旧脚本的无条件多 run 并发。
+单 run 建议 64 GB RAM 和至少 20 GB 可用磁盘。`max_memory_gb` 是资源声明，
+不替代调度器或容器限制。功能预处理通过 `preprocessing.max_parallel_runs` 启用有界
+run 级并发，默认值为 `1`，并且不得超过 `execution.max_cpus`。不要恢复旧脚本固定
+并发 10 个 run 的无条件策略；应根据 CPU、RAM 和存储 I/O 显式设置上限。
 
 ## 4. 批量规划与人工确认
 
@@ -222,6 +223,11 @@ fmri-agent run-batch \
 6. `mri_convert`：降采样到 2 mm 各向同性。
 7. 仅 `ses-01/run-01` 生成 subject 共享的两套 bbregister 文件，保存到
    `<preproc_dir>/<subject>/reg_output`；后续 run/session 只读复用，缺失时失败。
+
+不同 run 可由最多 `preprocessing.max_parallel_runs` 个 worker 并发执行，单个 run 内的
+上述命令顺序不变。每个 worker 使用独立命令日志且不写 SQLite；主线程等待全部 worker，
+检查所有核心产物和共享 registration 后再统一完成 `preprocess_func` 状态。后续 session
+已有 subject 级 registration，因此不会再次执行 bbregister。
 
 预处理 NIfTI 保留全部 volumes；此时不需要 `drop_last_trs`。人工 QC 至少包括
 motion、EPI/结构像边界、畸变校正、bbregister overlay、输出维度和 NaN/Inf。

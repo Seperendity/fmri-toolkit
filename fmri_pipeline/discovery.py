@@ -401,6 +401,7 @@ def build_sample_plan(
             if delta_te_ms is not None
             else None,
             "output_voxel_size": [2.0, 2.0, 2.0],
+            "max_parallel_runs": 1,
         },
         "glm": {
             "mode": "surface_first",

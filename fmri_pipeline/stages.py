@@ -8,6 +8,7 @@ import pickle
 import shutil
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -597,9 +598,26 @@ def preprocess_func(ctx: StageContext) -> List[Path]:
     voxel_size = [
         str(item) for item in ctx.config.data["preprocessing"]["output_voxel_size"]
     ]
-    outputs: List[Path] = []
+    max_parallel_runs = int(
+        ctx.config.data["preprocessing"]["max_parallel_runs"]
+    )
+    selected_bold = _selected_bold(ctx)
 
-    for run, bold in zip(ctx.config.data["selection"]["runs"], _selected_bold(ctx)):
+    def runner_for(run: str):
+        if max_parallel_runs == 1 or not isinstance(ctx.runner, CommandRunner):
+            return ctx.runner
+        log_path = (
+            Path(ctx.outputs["logs_dir"])
+            / "preprocess_func"
+            / ctx.subject
+            / ctx.session
+            / f"run-{run}.commands.jsonl"
+        )
+        return CommandRunner(log_path, env=ctx.runner.env)
+
+    def process_run(run: str, bold: Path) -> Dict[str, object]:
+        started = time.monotonic()
+        runner = runner_for(run)
         run_dir = preproc_root / f"run-{run}"
         run_dir.mkdir(parents=True, exist_ok=True)
         downsampled = run_dir / "f_downsampled.nii.gz"
@@ -655,80 +673,86 @@ def preprocess_func(ctx: StageContext) -> List[Path]:
             one_volume,
             downsampled,
         ]
-        if all(path.exists() for path in run_outputs) and not ctx.overwrite:
-            outputs.extend(run_outputs)
-            continue
-        ctx.runner.run(
-            [
-                "slicetimer",
-                "-i",
-                str(bold),
-                "-o",
-                str(stc),
-                "-r",
-                str(tr),
-                f"--tcustom={timing_path}",
-            ]
-        )
-        ctx.runner.run(
-            [
-                "mcflirt",
-                "-in",
-                str(stc),
-                "-out",
-                str(mc),
-                "-cost",
-                "normmi",
-                "-meanvol",
-                "-plots",
-            ]
-        )
-        echo_spacing = float(metadata["EffectiveEchoSpacing"])
-        phase = metadata.get("PhaseEncodingDirection")
-        pedir = "-y" if phase == "j-" else "y" if phase == "j" else None
-        if pedir is None:
-            raise ValueError(
-                f"unsupported phase encoding direction for epi_reg: {phase}"
+        recovered = all(path.exists() for path in run_outputs) and not ctx.overwrite
+        if not recovered:
+            runner.run(
+                [
+                    "slicetimer",
+                    "-i",
+                    str(bold),
+                    "-o",
+                    str(stc),
+                    "-r",
+                    str(tr),
+                    f"--tcustom={timing_path}",
+                ]
             )
-        epi_prefix = run_dir / "f_skip_stc_mc_fm"
-        ctx.runner.run(
-            [
-                "epi_reg",
-                f"--echospacing={echo_spacing}",
-                f"--wmseg={wmseg}",
-                f"--fmap={fmap_rads}",
-                f"--fmapmag={magnitude}",
-                f"--fmapmagbrain={fmap_brain}",
-                f"--pedir={pedir}",
-                f"--epi={mean}",
-                f"--t1={t1}",
-                f"--t1brain={anatomical_brain}",
-                f"--out={epi_prefix}",
-            ]
-        )
-        _require([warp, one_volume], "epi_reg")
-        ctx.runner.run(
-            [
-                "applywarp",
-                "-i",
-                str(mc),
-                "-r",
-                str(t1),
-                "-w",
-                str(warp),
-                "--interp=spline",
-                "-o",
-                str(warped),
-            ]
-        )
-        ctx.runner.run(
-            ["mri_convert", "--voxsize", *voxel_size, str(warped), str(downsampled)]
-        )
+            runner.run(
+                [
+                    "mcflirt",
+                    "-in",
+                    str(stc),
+                    "-out",
+                    str(mc),
+                    "-cost",
+                    "normmi",
+                    "-meanvol",
+                    "-plots",
+                ]
+            )
+            echo_spacing = float(metadata["EffectiveEchoSpacing"])
+            phase = metadata.get("PhaseEncodingDirection")
+            pedir = "-y" if phase == "j-" else "y" if phase == "j" else None
+            if pedir is None:
+                raise ValueError(
+                    f"unsupported phase encoding direction for epi_reg: {phase}"
+                )
+            epi_prefix = run_dir / "f_skip_stc_mc_fm"
+            runner.run(
+                [
+                    "epi_reg",
+                    f"--echospacing={echo_spacing}",
+                    f"--wmseg={wmseg}",
+                    f"--fmap={fmap_rads}",
+                    f"--fmapmag={magnitude}",
+                    f"--fmapmagbrain={fmap_brain}",
+                    f"--pedir={pedir}",
+                    f"--epi={mean}",
+                    f"--t1={t1}",
+                    f"--t1brain={anatomical_brain}",
+                    f"--out={epi_prefix}",
+                ]
+            )
+            _require([warp, one_volume], f"run-{run} epi_reg")
+            runner.run(
+                [
+                    "applywarp",
+                    "-i",
+                    str(mc),
+                    "-r",
+                    str(t1),
+                    "-w",
+                    str(warp),
+                    "--interp=spline",
+                    "-o",
+                    str(warped),
+                ]
+            )
+            runner.run(
+                [
+                    "mri_convert",
+                    "--voxsize",
+                    *voxel_size,
+                    str(warped),
+                    str(downsampled),
+                ]
+            )
+
         registration_driver = ctx.session == "ses-01" and run == "01"
         if registration_driver and (
             not register.exists() or not init_register.exists() or ctx.overwrite
         ):
-            ctx.runner.run(
+            runner.run(
                 [
                     "bbregister",
                     "--s",
@@ -751,7 +775,7 @@ def preprocess_func(ctx: StageContext) -> List[Path]:
             or not init_register_downsampled.exists()
             or ctx.overwrite
         ):
-            ctx.runner.run(
+            runner.run(
                 [
                     "bbregister",
                     "--s",
@@ -769,8 +793,80 @@ def preprocess_func(ctx: StageContext) -> List[Path]:
                     "0",
                 ]
             )
-        outputs.extend(run_outputs)
-    return _require(outputs + registration_outputs, "preprocess_func",)
+        _require(run_outputs, f"run-{run} preprocess_func")
+        if registration_driver:
+            _require(registration_outputs, "ses-01/run-01 registration")
+        command_log = getattr(runner, "log_path", None)
+        return {
+            "run": run,
+            "outputs": run_outputs,
+            "recovered_existing_output": recovered,
+            "duration_seconds": time.monotonic() - started,
+            "command_log": str(command_log) if command_log is not None else None,
+        }
+
+    run_inputs = list(zip(selected_runs, selected_bold))
+    worker_count = min(max_parallel_runs, len(run_inputs))
+    results_by_run: Dict[str, Dict[str, object]] = {}
+    failures: Dict[str, str] = {}
+    if worker_count == 1:
+        for run, bold in run_inputs:
+            results_by_run[run] = process_run(run, bold)
+    else:
+        with ThreadPoolExecutor(
+            max_workers=worker_count,
+            thread_name_prefix="fmri-preprocess",
+        ) as executor:
+            futures = {
+                executor.submit(process_run, run, bold): run
+                for run, bold in run_inputs
+            }
+            for future in as_completed(futures):
+                run = futures[future]
+                try:
+                    results_by_run[run] = future.result()
+                except Exception as error:
+                    failures[run] = f"{type(error).__name__}: {error}"
+
+    report_path = Path(ctx.outputs["qc_dir"]) / "preprocess_func_execution.json"
+    ordered_results = [
+        results_by_run[run] for run in selected_runs if run in results_by_run
+    ]
+    report = {
+        "valid": not failures and len(ordered_results) == len(selected_runs),
+        "subject": ctx.subject,
+        "session": ctx.session,
+        "configured_max_parallel_runs": max_parallel_runs,
+        "worker_count": worker_count,
+        "registration_reused": not registration_driver_selected,
+        "registration_outputs": [str(path) for path in registration_outputs],
+        "runs": [
+            {
+                **result,
+                "outputs": [str(path) for path in result["outputs"]],
+            }
+            for result in ordered_results
+        ],
+        "failures": failures,
+    }
+    _write_json(report_path, report)
+    if failures:
+        details = "; ".join(
+            f"run-{run}: {message}" for run, message in sorted(failures.items())
+        )
+        raise RuntimeError(f"parallel functional preprocessing failed: {details}")
+    if not report["valid"]:
+        raise RuntimeError("functional preprocessing did not return every selected run")
+
+    outputs = [
+        path
+        for run in selected_runs
+        for path in results_by_run[run]["outputs"]
+    ]
+    return _require(
+        [*outputs, *registration_outputs, report_path],
+        "preprocess_func",
+    )
 
 
 def validate_design(ctx: StageContext) -> List[Path]:

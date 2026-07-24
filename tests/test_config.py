@@ -126,6 +126,28 @@ def test_scientific_parameters_are_strictly_validated(tmp_path, mutate, message)
         PipelineConfig.from_dict(data)
 
 
+def test_preprocessing_parallel_run_defaults_and_cpu_limit(tmp_path):
+    data = minimal_config(tmp_path)
+    config = PipelineConfig.from_dict(data)
+    assert config.data["preprocessing"]["max_parallel_runs"] == 1
+
+    data["preprocessing"]["max_parallel_runs"] = 6
+    data["execution"]["max_cpus"] = 6
+    config = PipelineConfig.from_dict(data)
+    assert config.data["preprocessing"]["max_parallel_runs"] == 6
+
+    data["preprocessing"]["max_parallel_runs"] = 7
+    with pytest.raises(ConfigError, match="cannot exceed execution.max_cpus"):
+        PipelineConfig.from_dict(data)
+
+
+def test_preprocessing_parallel_runs_must_be_positive(tmp_path):
+    data = minimal_config(tmp_path)
+    data["preprocessing"]["max_parallel_runs"] = 0
+    with pytest.raises(ConfigError, match="must be a positive integer"):
+        PipelineConfig.from_dict(data)
+
+
 def test_surface_first_is_default_for_configs_without_a_mode(tmp_path):
     data = minimal_config(tmp_path)
     data["glm"].pop("mode")

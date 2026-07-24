@@ -1,5 +1,7 @@
 import json
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 
@@ -376,6 +378,142 @@ def test_preprocess_later_session_requires_ses01_shared_registration(
         preprocess_func(
             StageContext(PipelineConfig.from_dict(data), None, None, "later-session")
         )
+
+
+def test_preprocess_func_limits_parallel_runs_and_preserves_commands(tmp_path: Path):
+    data = minimal_config(tmp_path)
+    data["selection"]["sessions"] = ["ses-02"]
+    runs = [f"{index:02d}" for index in range(1, 8)]
+    data["selection"]["runs"] = runs
+    data["glm"]["design"]["selected_run_indices"] = list(range(len(runs)))
+    data["preprocessing"]["max_parallel_runs"] = 6
+    data["execution"]["max_cpus"] = 6
+
+    bids = Path(data["outputs"]["bids_dir"]) / "sub-01" / "ses-02"
+    anat = bids / "anat"
+    fmap = bids / "fmap"
+    func = bids / "func"
+    for directory in (anat, fmap, func):
+        directory.mkdir(parents=True)
+    (anat / "sub-01_ses-02_T1w.nii.gz").write_bytes(b"t1")
+    (fmap / "sub-01_ses-02_magnitude1.nii.gz").write_bytes(b"magnitude")
+    for run in runs:
+        bold = func / f"sub-01_ses-02_task-visual_run-{run}_bold.nii.gz"
+        bold.write_bytes(b"bold")
+        bold.with_name(bold.name[:-7] + ".json").write_text(
+            json.dumps(
+                {
+                    "RepetitionTime": 1.5,
+                    "SliceTiming": [0.0, 0.75],
+                    "EffectiveEchoSpacing": 0.000275003,
+                    "PhaseEncodingDirection": "j-",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    session_preproc = (
+        Path(data["outputs"]["preproc_dir"])
+        / "sub-01"
+        / "ses-02"
+        / "anat_fieldmap"
+    )
+    session_preproc.mkdir(parents=True)
+    for name in (
+        "T1_brain.nii.gz",
+        "T1_wmseg.nii.gz",
+        "fmap_mag_brain.nii.gz",
+        "fmap_rads.nii.gz",
+    ):
+        (session_preproc / name).write_bytes(b"input")
+
+    registration = Path(data["outputs"]["preproc_dir"]) / "sub-01" / "reg_output"
+    registration.mkdir(parents=True)
+    for name in (
+        "register.dof6.dat",
+        "init.register.dof6.dat",
+        "register.dof6.dat.mincost",
+        "register.dof6.dat.param",
+        "register.downsampledfunc.dof6.dat",
+        "init.register.downsampledfunc.dof6.dat",
+        "register.downsampledfunc.dof6.dat.mincost",
+        "register.downsampledfunc.dof6.dat.param",
+    ):
+        (registration / name).write_bytes(b"registration")
+
+    class Runner:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.release_applywarp = threading.Event()
+            self.active_applywarp = 0
+            self.max_active_applywarp = 0
+            self.calls = []
+
+        @staticmethod
+        def _touch(path):
+            output = Path(path)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(b"output")
+
+        def run(self, command):
+            command = [str(value) for value in command]
+            run = next(
+                token.split("run-")[1][:2]
+                for token in command
+                if "run-" in token
+            )
+            with self.lock:
+                self.calls.append((run, command[0]))
+
+            if command[0] == "slicetimer":
+                self._touch(command[command.index("-o") + 1])
+            elif command[0] == "mcflirt":
+                output = command[command.index("-out") + 1]
+                self._touch(output)
+                self._touch(output + ".par")
+                self._touch(output + "_mean_reg.nii.gz")
+            elif command[0] == "epi_reg":
+                prefix = next(
+                    item.split("=", 1)[1]
+                    for item in command
+                    if item.startswith("--out=")
+                )
+                self._touch(prefix + "_warp.nii.gz")
+                self._touch(prefix + "_1vol.nii.gz")
+            elif command[0] == "applywarp":
+                with self.lock:
+                    self.active_applywarp += 1
+                    self.max_active_applywarp = max(
+                        self.max_active_applywarp, self.active_applywarp
+                    )
+                    if self.active_applywarp == 6:
+                        self.release_applywarp.set()
+                assert self.release_applywarp.wait(timeout=2)
+                time.sleep(0.01)
+                self._touch(command[command.index("-o") + 1])
+                with self.lock:
+                    self.active_applywarp -= 1
+            elif command[0] == "mri_convert":
+                self._touch(command[-1])
+            else:
+                raise AssertionError(f"unexpected command: {command[0]}")
+
+    runner = Runner()
+    outputs = preprocess_func(
+        StageContext(PipelineConfig.from_dict(data), runner, None, "parallel-preproc")
+    )
+
+    assert runner.max_active_applywarp == 6
+    expected = ["slicetimer", "mcflirt", "epi_reg", "applywarp", "mri_convert"]
+    for run in runs:
+        assert [name for label, name in runner.calls if label == run] == expected
+    report_path = Path(data["outputs"]["qc_dir"]) / "preprocess_func_execution.json"
+    report = json.loads(report_path.read_text())
+    assert report["valid"] is True
+    assert report["worker_count"] == 6
+    assert report["registration_reused"] is True
+    assert len(report["runs"]) == 7
+    assert report_path in outputs
 
 
 def test_project_func_surface_omits_unused_smoothed_files(tmp_path: Path):

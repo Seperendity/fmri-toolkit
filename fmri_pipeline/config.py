@@ -71,6 +71,7 @@ REQUIRED_SECTION_FIELDS = {
         "distortion_correction",
         "fieldmap_delta_te_ms",
         "output_voxel_size",
+        "max_parallel_runs",
     },
     "glm": {
         "mode",
@@ -122,6 +123,7 @@ SECTION_FIELDS = {
         "distortion_correction",
         "fieldmap_delta_te_ms",
         "output_voxel_size",
+        "max_parallel_runs",
     },
     "glm": {
         "mode",
@@ -172,6 +174,9 @@ DEFERRED_DESIGN_POINTERS = (
 def _with_processing_defaults(data: Mapping[str, Any]) -> Dict[str, Any]:
     """Normalize legacy configs to the current, history-compatible behavior."""
     normalized = copy.deepcopy(dict(data))
+    preprocessing = normalized.get("preprocessing")
+    if isinstance(preprocessing, dict):
+        preprocessing.setdefault("max_parallel_runs", 1)
     glm = normalized.get("glm")
     if isinstance(glm, dict):
         glm.setdefault("mode", "surface_first")
@@ -563,6 +568,15 @@ class PipelineConfig:
             raise ConfigError(
                 "preprocessing.distortion_correction currently supports only siemens_phasediff"
             )
+        max_parallel_runs = preprocessing["max_parallel_runs"]
+        if (
+            not isinstance(max_parallel_runs, int)
+            or isinstance(max_parallel_runs, bool)
+            or max_parallel_runs < 1
+        ):
+            raise ConfigError(
+                "preprocessing.max_parallel_runs must be a positive integer"
+            )
         execution = self.data["execution"]
         if (
             not isinstance(execution["max_cpus"], int)
@@ -570,6 +584,10 @@ class PipelineConfig:
             or execution["max_cpus"] < 1
         ):
             raise ConfigError("execution.max_cpus must be a positive integer")
+        if max_parallel_runs > execution["max_cpus"]:
+            raise ConfigError(
+                "preprocessing.max_parallel_runs cannot exceed execution.max_cpus"
+            )
         if (
             not isinstance(execution["max_memory_gb"], (int, float))
             or isinstance(execution["max_memory_gb"], bool)
