@@ -19,10 +19,34 @@ class DesignSummary:
     events_per_run: List[int]
 
 
+def load_design_array(path: Union[Path, str]) -> np.ndarray:
+    design_path = Path(path)
+    try:
+        array = np.load(design_path, mmap_mode="r")
+    except ValueError as error:
+        # Standardized session-design files are scalar object arrays containing
+        # metadata plus the actual matrix in the ``design`` field. Object arrays
+        # cannot be memory-mapped, so load these trusted local files explicitly.
+        if "Python objects in dtype" not in str(error):
+            raise
+        payload_array = np.load(design_path, allow_pickle=True)
+        if payload_array.shape != () or payload_array.dtype != object:
+            raise ValueError(
+                f"unsupported object design payload in {design_path}"
+            ) from error
+        payload = payload_array.item()
+        if not isinstance(payload, dict) or "design" not in payload:
+            raise ValueError(
+                f"object design payload must contain a design field: {design_path}"
+            ) from error
+        array = np.asarray(payload["design"])
+    return array
+
+
 def load_design_runs(
     path: Union[Path, str], selected_indices: Sequence[int]
 ) -> Tuple[List[np.ndarray], DesignSummary]:
-    array = np.load(Path(path), mmap_mode="r")
+    array = load_design_array(path)
     if array.ndim == 4 and array.shape[0] == 1:
         runs = array[0]
     elif array.ndim == 3:
@@ -94,9 +118,11 @@ def remove_inactive_conditions(
 
 
 def trial_keep_mask(
-    num_runs: int, stimuli_per_run: int, remove_every_n: int
+    num_runs: int, stimuli_per_run: int, remove_every_n: Optional[int]
 ) -> np.ndarray:
     mask = np.ones(num_runs * stimuli_per_run, dtype=bool)
+    if remove_every_n is None:
+        return mask
     for run_index in range(num_runs):
         start = run_index * stimuli_per_run
         mask[

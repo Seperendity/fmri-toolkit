@@ -39,3 +39,25 @@ def test_trial_keep_mask_matches_repository_rule():
     mask = trial_keep_mask(1, stimuli_per_run=105, remove_every_n=21)
     assert np.flatnonzero(~mask).tolist() == [20, 41, 62, 83, 104]
     assert int(mask.sum()) == 100
+
+
+def test_trial_keep_mask_can_keep_every_trial():
+    mask = trial_keep_mask(2, stimuli_per_run=63, remove_every_n=None)
+    assert mask.shape == (126,)
+    assert mask.all()
+
+
+def test_load_design_runs_accepts_standardized_metadata_payload(tmp_path: Path):
+    design = np.zeros((2, 4, 3), dtype=np.uint8)
+    design[0, 1, 0] = 1
+    design[1, 2, 1] = 1
+    path = tmp_path / "session-01_design.npy"
+    np.save(path, {"format_version": 1, "design": design})
+
+    runs, summary = load_design_runs(path, [0, 1])
+
+    assert len(runs) == 2
+    assert np.array_equal(runs[0], design[0])
+    assert np.array_equal(runs[1], design[1])
+    assert summary.shape == (2, 4, 3)
+    assert summary.events_per_run == [1, 1]

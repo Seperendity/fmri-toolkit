@@ -464,10 +464,24 @@ class PipelineConfig:
             raise ConfigError("surface.filename_style must be legacy_underscore")
 
         extraction = self.data["beta_extraction"]
-        for name in ("stimuli_per_run", "remove_every_n"):
-            value = extraction[name]
-            if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
-                raise ConfigError(f"beta_extraction.{name} must be a positive integer")
+        stimuli_per_run = extraction["stimuli_per_run"]
+        if (
+            not isinstance(stimuli_per_run, int)
+            or isinstance(stimuli_per_run, bool)
+            or stimuli_per_run <= 0
+        ):
+            raise ConfigError(
+                "beta_extraction.stimuli_per_run must be a positive integer"
+            )
+        remove_every_n = extraction["remove_every_n"]
+        if remove_every_n is not None and (
+            not isinstance(remove_every_n, int)
+            or isinstance(remove_every_n, bool)
+            or remove_every_n <= 0
+        ):
+            raise ConfigError(
+                "beta_extraction.remove_every_n must be a positive integer or null"
+            )
         start_stim_idx = extraction.get("start_stim_idx", 0)
         if (
             not isinstance(start_stim_idx, int)

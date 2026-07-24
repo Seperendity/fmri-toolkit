@@ -12,6 +12,7 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
 
 from .commands import CommandRunner
 from .config import PipelineConfig
+from .design import load_design_array
 
 
 @dataclass(frozen=True)
@@ -216,7 +217,7 @@ def _inspect_design(
         result["issues"].append("design file does not exist")
         return result
     try:
-        array = np.load(path, mmap_mode="r")
+        array = load_design_array(path)
     except (OSError, ValueError) as error:
         result["status"] = "conflict"
         result["issues"].append(f"cannot load design: {error}")

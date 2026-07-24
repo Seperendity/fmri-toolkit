@@ -11,6 +11,7 @@ import numpy as np
 
 from .bids_resolver import BidsResolver, parse_bids_file
 from .config import PipelineConfig
+from .design import load_design_array
 
 
 SENSITIVE_SIDECAR_FIELDS = {
@@ -98,7 +99,7 @@ def write_events_files(
         return []
     resolver = resolver or BidsResolver(config.data["outputs"]["bids_dir"])
     design_config = config.data["glm"]["design"]
-    array = np.load(design_config["path"], mmap_mode="r")
+    array = load_design_array(design_config["path"])
     if array.ndim == 4 and array.shape[0] == 1:
         design_runs = array[0]
     elif array.ndim == 3:

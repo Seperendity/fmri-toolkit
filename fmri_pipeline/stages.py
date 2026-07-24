@@ -1892,7 +1892,7 @@ def mask_betas(ctx: StageContext) -> List[Path]:
     extraction = ctx.config.data["beta_extraction"]
     num_runs = len(ctx.config.data["selection"]["runs"])
     keep = trial_keep_mask(
-        num_runs, int(extraction["stimuli_per_run"]), int(extraction["remove_every_n"])
+        num_runs, int(extraction["stimuli_per_run"]), extraction["remove_every_n"]
     )
     if keep.shape[0] != data.shape[1]:
         raise ValueError(

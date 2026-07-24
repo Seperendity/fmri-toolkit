@@ -304,7 +304,7 @@ def _run_glm_sessions(args: argparse.Namespace) -> int:
         keep = trial_keep_mask(
             len(data["selection"]["runs"]),
             int(extraction["stimuli_per_run"]),
-            int(extraction["remove_every_n"]),
+            extraction["remove_every_n"],
         )
         stop_stimulus = next_stimulus + int(keep.sum())
         resolved.append((session, config, next_stimulus, stop_stimulus))
