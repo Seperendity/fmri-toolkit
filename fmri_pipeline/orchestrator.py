@@ -175,6 +175,10 @@ def _stage_input_fingerprint(config: PipelineConfig, stage: str) -> str:
                     / subject
                     / session
                     / "TYPED_FITHRF_GLMDENOISE_RR.npy",
+                    Path(outputs["glm_dir"])
+                    / subject
+                    / session
+                    / "TYPEB_FITHRF.npy",
                     preproc_subject
                     / "reg_output"
                     / "register.downsampledfunc.dof6.dat",

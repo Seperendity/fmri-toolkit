@@ -1176,6 +1176,16 @@ def _validate_glm_inputs(
     return trs[0], report_path
 
 
+def _preferred_glm_output(output: Path, fallback_model: str) -> Path:
+    typed = output / "TYPED_FITHRF_GLMDENOISE_RR.npy"
+    if typed.exists():
+        return typed
+    typeb = output / "TYPEB_FITHRF.npy"
+    if fallback_model == "typeb_if_typed_missing" and typeb.exists():
+        return typeb
+    return typed
+
+
 def _surface_glm_output_dir(ctx: StageContext, hemi: str) -> Path:
     return (
         Path(ctx.outputs["glm_dir"])
@@ -1268,16 +1278,23 @@ def _glmsingle_surface(ctx: StageContext) -> List[Path]:
         functional = functional_by_hemi[hemi]
         output = _surface_glm_output_dir(ctx, hemi)
         figures = output / "figures"
-        output.mkdir(parents=True, exist_ok=True)
-        figures.mkdir(parents=True, exist_ok=True)
+        output.parent.mkdir(parents=True, exist_ok=True)
         typed = output / "TYPED_FITHRF_GLMDENOISE_RR.npy"
+        typeb = output / "TYPEB_FITHRF.npy"
         condition_path = output / "condition_indices.npy"
         execution_report = (
             Path(ctx.outputs["qc_dir"]) / f"glm_execution_{hemi}.json"
         )
-        recovered = typed.exists() and condition_path.exists() and not ctx.overwrite
+        selected = _preferred_glm_output(output, config["fallback_model"])
+        recovered = selected.exists() and condition_path.exists() and not ctx.overwrite
         duration = None
+        quarantined_output = None
         if not recovered:
+            if output.exists():
+                quarantined_output = output.with_name(
+                    f"{output.name}.incomplete-{time.time_ns()}"
+                )
+                output.rename(quarantined_output)
             data_runs = []
             drop = int(config["drop_last_trs"])
             for run, path in zip(runs, functional):
@@ -1307,11 +1324,12 @@ def _glmsingle_surface(ctx: StageContext) -> List[Path]:
                 )
             duration = time.monotonic() - started
             np.save(condition_path, condition_indices)
-            _require([typed, condition_path], f"glmsingle {hemi}")
+            selected = _preferred_glm_output(output, config["fallback_model"])
+            _require([selected, condition_path], f"glmsingle {hemi}")
 
         first_shape = nib.load(str(functional[0])).shape
         beta_validation = _validate_surface_typed(
-            typed,
+            selected,
             expected_vertices=int(first_shape[0]),
             expected_trials=expected_trials,
         )
@@ -1337,12 +1355,17 @@ def _glmsingle_surface(ctx: StageContext) -> List[Path]:
             "options": options,
             "duration_seconds": duration,
             "recovered_existing_output": recovered,
+            "quarantined_incomplete_output": (
+                str(quarantined_output) if quarantined_output else None
+            ),
+            "model_source": selected.name,
+            "fallback_to_typeb": selected == typeb,
             "warnings": "ignored to match GetGLM_beta_test_typeA.py",
             **beta_validation,
         }
         _write_json(execution_report, hemi_report)
         hemisphere_reports.append(hemi_report)
-        completed.extend([typed, condition_path, execution_report])
+        completed.extend([selected, condition_path, execution_report])
 
     summary = _write_json(
         Path(ctx.outputs["qc_dir"]) / "glm_execution.json",
@@ -1387,9 +1410,11 @@ def glmsingle(ctx: StageContext) -> List[Path]:
     output.mkdir(parents=True, exist_ok=True)
     figures.mkdir(parents=True, exist_ok=True)
     typed = output / "TYPED_FITHRF_GLMDENOISE_RR.npy"
+    typeb = output / "TYPEB_FITHRF.npy"
+    selected = _preferred_glm_output(output, config["fallback_model"])
     condition_path = output / "condition_indices.npy"
     execution_report = Path(ctx.outputs["qc_dir"]) / "glm_execution.json"
-    completed = [typed, condition_path, input_report, execution_report]
+    completed = [selected, condition_path, input_report, execution_report]
     options = {
         "wantlibrary": int(bool(config["options"]["wantlibrary"])),
         "wantglmdenoise": int(bool(config["options"]["wantglmdenoise"])),
@@ -1402,13 +1427,13 @@ def glmsingle(ctx: StageContext) -> List[Path]:
         np.stack([np.count_nonzero(design, axis=0) for design in design_runs]), axis=0
     )
 
-    def validate_typed_output() -> List[int]:
+    def validate_beta_output() -> List[int]:
         try:
-            payload = np.load(typed, allow_pickle=True).item()
+            payload = np.load(selected, allow_pickle=True).item()
         except (OSError, ValueError) as error:
-            raise ValueError(f"unreadable GLMsingle Type-D output: {typed}") from error
+            raise ValueError(f"unreadable GLMsingle beta output: {selected}") from error
         if not isinstance(payload, dict) or "betasmd" not in payload:
-            raise ValueError(f"betasmd missing from GLMsingle Type-D output: {typed}")
+            raise ValueError(f"betasmd missing from GLMsingle beta output: {selected}")
         betas = np.asarray(payload["betasmd"])
         expected = (*nib.load(str(functional[0])).shape[:3], sum(trial_counts))
         if betas.shape != expected:
@@ -1425,7 +1450,7 @@ def glmsingle(ctx: StageContext) -> List[Path]:
         nonfinite_signal_voxels = nonfinite_voxels & (meanvol != 0)
         if nonfinite_signal_voxels.any():
             raise ValueError(
-                "GLMsingle Type-D betas contain NaN or Inf in nonzero-signal voxels"
+                "GLMsingle betas contain NaN or Inf in nonzero-signal voxels"
             )
         return {
             "shape": list(betas.shape),
@@ -1436,7 +1461,7 @@ def glmsingle(ctx: StageContext) -> List[Path]:
     def write_execution_report(
         *, duration_seconds: Optional[float], recovered: bool, warning_rows: List[dict]
     ) -> None:
-        beta_validation = validate_typed_output()
+        beta_validation = validate_beta_output()
         _write_json(
             execution_report,
             {
@@ -1455,14 +1480,16 @@ def glmsingle(ctx: StageContext) -> List[Path]:
                 "options": options,
                 "duration_seconds": duration_seconds,
                 "recovered_existing_output": recovered,
+                "model_source": selected.name,
+                "fallback_to_typeb": selected == typeb,
                 "warnings": warning_rows,
                 "beta_shape": beta_validation["shape"],
                 "nonfinite_background_voxels": beta_validation[
                     "nonfinite_background_voxels"
                 ],
                 "finite_signal_voxels": beta_validation["finite_signal_voxels"],
-                "output": str(typed),
-                "output_size_bytes": typed.stat().st_size,
+                "output": str(selected),
+                "output_size_bytes": selected.stat().st_size,
             },
         )
 
@@ -1491,7 +1518,9 @@ def glmsingle(ctx: StageContext) -> List[Path]:
             figuredir=str(figures),
         )
     np.save(condition_path, condition_indices)
-    _require([typed, condition_path], "glmsingle")
+    selected = _preferred_glm_output(output, config["fallback_model"])
+    completed = [selected, condition_path, input_report, execution_report]
+    _require([selected, condition_path], "glmsingle")
     warning_counts = Counter(
         (item.category.__name__, str(item.message)) for item in captured
     )
@@ -1570,6 +1599,12 @@ def _finalize_surface_glm(ctx: StageContext) -> List[Path]:
             raise ValueError(
                 f"{hemi} GLMsingle betas have invalid non-background values"
             )
+        # GLMsingle leaves NaNs at zero-signal background vertices. Replace only
+        # those validated background values before smoothing so they cannot
+        # propagate into valid cortex; non-background nonfinite values fail above.
+        nonfinite_values_replaced = int((~np.isfinite(betas)).sum())
+        if nonfinite_values_replaced:
+            betas = np.nan_to_num(betas, copy=True)
 
         raw = _legacy_surface_beta_path(ctx, hemi, smoothed=False)
         smooth = _legacy_surface_beta_path(ctx, hemi, smoothed=True)
@@ -1611,6 +1646,9 @@ def _finalize_surface_glm(ctx: StageContext) -> List[Path]:
                 "nonfinite_background_vertices_before_smoothing": int(
                     nonfinite.sum()
                 ),
+                "nonfinite_background_values_replaced_with_zero": (
+                    nonfinite_values_replaced
+                ),
                 "finite_after_smoothing": True,
             }
         )
@@ -1639,12 +1677,11 @@ def volume_to_surface(ctx: StageContext) -> List[Path]:
     if _processing_mode(ctx) == "surface_first":
         return _finalize_surface_glm(ctx)
 
-    glm_file = (
-        Path(ctx.outputs["glm_dir"])
-        / ctx.subject
-        / ctx.session
-        / "TYPED_FITHRF_GLMDENOISE_RR.npy"
+    glm_output = Path(ctx.outputs["glm_dir"]) / ctx.subject / ctx.session
+    glm_file = _preferred_glm_output(
+        glm_output, ctx.config.data["glm"]["fallback_model"]
     )
+    _require([glm_file], "volume-to-surface GLMsingle beta input")
     payload = np.load(glm_file, allow_pickle=True).item()
     if "betasmd" not in payload:
         raise KeyError(f"betasmd missing from {glm_file}")
@@ -1660,7 +1697,11 @@ def volume_to_surface(ctx: StageContext) -> List[Path]:
     nonfinite_beta_voxels = int((~np.isfinite(betas).all(axis=-1)).sum())
     # Preserve glm_beta/v2fs.py's relative layout. The configured surface_dir
     # replaces only the old results root.
-    glm_name = "betas_fithrf_GLMdenoise_RR"
+    glm_name = (
+        "betas_fithrf_GLMdenoise_RR"
+        if glm_file.name == "TYPED_FITHRF_GLMDENOISE_RR.npy"
+        else "betas_fithrf"
+    )
     session_label = ctx.session_label
     subject_output = Path(ctx.outputs["surface_dir"]) / ctx.subject
     beta_output = subject_output / "beta" / glm_name

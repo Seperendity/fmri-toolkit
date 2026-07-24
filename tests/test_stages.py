@@ -213,6 +213,7 @@ def test_glmsingle_validates_inputs_and_writes_execution_qc(
             calls["stimdur"] = stimdur
             calls["tr"] = tr
             Path(figuredir).mkdir(parents=True, exist_ok=True)
+            Path(outputdir).mkdir(parents=True, exist_ok=True)
             np.save(
                 Path(outputdir) / "TYPED_FITHRF_GLMDENOISE_RR.npy",
                 {
@@ -653,6 +654,7 @@ def test_surface_first_glmsingle_runs_lh_then_rh_on_unsmoothed_float64(
                     "options": self.options,
                 }
             )
+            Path(outputdir).mkdir(parents=True, exist_ok=True)
             np.save(
                 Path(outputdir) / "TYPED_FITHRF_GLMDENOISE_RR.npy",
                 {
@@ -681,6 +683,78 @@ def test_surface_first_glmsingle_runs_lh_then_rh_on_unsmoothed_float64(
     assert [call["means"] for call in calls] == [[1.0], [2.0]]
     assert all(call["options"]["wantfileoutputs"] == [0, 1, 0, 1] for call in calls)
     assert sum(path.name == "TYPED_FITHRF_GLMDENOISE_RR.npy" for path in outputs) == 2
+
+
+def test_surface_first_glmsingle_recovers_typeb_when_typed_is_missing(
+    tmp_path: Path, monkeypatch
+):
+    data = minimal_config(tmp_path)
+    data["glm"]["mode"] = "surface_first"
+    design = np.zeros((1, 1, 5, 4), dtype=np.float32)
+    design[0, 0, 1, 1] = 1
+    design[0, 0, 3, 3] = 1
+    design_path = tmp_path / "design.npy"
+    np.save(design_path, design)
+    data["glm"]["design"] = {
+        "provider": "external_npy",
+        "path": str(design_path),
+        "selected_run_indices": [0],
+        "drop_inactive_conditions": False,
+    }
+    surface_run = (
+        Path(data["outputs"]["surface_dir"])
+        / "functional/sub-01/ses-01/run-01"
+    )
+    surface_run.mkdir(parents=True)
+    for hemi in ("lh", "rh"):
+        nib.save(
+            nib.Nifti1Image(np.ones((4, 1, 1, 7), dtype=np.float32), np.eye(4)),
+            surface_run / f"{hemi}.func.fs5.nii.gz",
+        )
+        output = (
+            Path(data["outputs"]["glm_dir"])
+            / f"GLMsingle_outputs_{hemi}fs5/full/sub-01/func1pt8mm/ses-01"
+        )
+        output.mkdir(parents=True)
+        np.save(
+            output / "TYPEB_FITHRF.npy",
+            {
+                "betasmd": np.zeros((4, 1, 1, 2), dtype=np.float32),
+                "meanvol": np.ones((4, 1, 1), dtype=np.float32),
+            },
+        )
+        np.save(output / "condition_indices.npy", np.arange(4))
+
+    func = Path(data["outputs"]["bids_dir"]) / "sub-01/ses-01/func"
+    func.mkdir(parents=True)
+    bold = func / "sub-01_ses-01_task-visual_run-01_bold.nii.gz"
+    nib.save(nib.Nifti1Image(np.zeros((2, 2, 2, 7)), np.eye(4)), bold)
+    bold.with_name("sub-01_ses-01_task-visual_run-01_bold.json").write_text(
+        json.dumps({"RepetitionTime": 1.5}), encoding="utf-8"
+    )
+
+    class UnexpectedGLMSingle:
+        def __init__(self, options):
+            raise AssertionError("existing Type-B output should be recovered")
+
+    package = types.ModuleType("glmsingle")
+    module = types.ModuleType("glmsingle.glmsingle")
+    module.GLM_single = UnexpectedGLMSingle
+    monkeypatch.setitem(sys.modules, "glmsingle", package)
+    monkeypatch.setitem(sys.modules, "glmsingle.glmsingle", module)
+
+    outputs = glmsingle(
+        StageContext(PipelineConfig.from_dict(data), None, None, "surface-typeb")
+    )
+
+    assert sum(path.name == "TYPEB_FITHRF.npy" for path in outputs) == 2
+    for hemi in ("lh", "rh"):
+        report = json.loads(
+            (Path(data["outputs"]["qc_dir"]) / f"glm_execution_{hemi}.json").read_text()
+        )
+        assert report["model_source"] == "TYPEB_FITHRF.npy"
+        assert report["fallback_to_typeb"] is True
+        assert report["recovered_existing_output"] is True
 
 
 def test_surface_first_finalize_uses_both_typeb_files_if_one_typed_is_missing(
