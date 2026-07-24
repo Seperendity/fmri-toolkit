@@ -110,7 +110,17 @@ def test_design_inspection_validates_study_contract(tmp_path: Path):
     info = _inspect_design(path, detected_runs=1, dicom_volumes=334)
     assert info["status"] == "auto_verified"
     assert info["events_per_run"] == [105]
+    assert info["inferred_stimuli_per_run"] == 105
     assert info["inferred_drop_last_trs"] == 2
+
+    design = np.zeros((1, 1, 332, 63), dtype=np.float32)
+    for index in range(63):
+        design[0, 0, index, index] = 1
+    np.save(path, design)
+    info = _inspect_design(path, detected_runs=1, dicom_volumes=334)
+    assert info["status"] == "auto_verified"
+    assert info["events_per_run"] == [63]
+    assert info["inferred_stimuli_per_run"] == 63
 
     design[0, 0, 0, 1] = 1
     np.save(path, design)

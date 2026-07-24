@@ -150,7 +150,7 @@ fmri-agent plan-batch \
 | `--workdir` | batch 配置、状态、日志和全部新结果的保存目录 |
 | `--subject` | BIDS subject，例如 `sub-05` |
 | `--freesurfer-subject` | `$SUBJECTS_DIR` 中已有的重建名称，例如 `sub05` |
-| `--anatomy-session` | T1 来源 session；只有首次采集 T1 时指定 `ses-01` |
+| `--anatomy-session` | 可显式声明固定值 `ses-01`；其他值违反采集协议并会被拒绝 |
 | `--slice-timing-file` | 固定 tcustom 文件；严格复现原脚本时必须指定 |
 | `--runs` | 可选，只处理指定 run，例如 `--runs 01 02 03 04`；默认自动发现全部 |
 | `--design-root` | 可选，设计矩阵已准备好时可在规划阶段直接指定 |

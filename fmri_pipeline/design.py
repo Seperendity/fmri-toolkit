@@ -73,6 +73,7 @@ def validate_design_alignment(
     functional_paths: Sequence[Union[Path, str]],
     drop_last_trs: int,
     run_labels: Optional[Sequence[str]] = None,
+    expected_events_per_run: Optional[int] = None,
 ) -> List[dict]:
     if len(design_runs) != len(functional_paths):
         raise ValueError(
@@ -87,6 +88,23 @@ def validate_design_alignment(
         raise ValueError("run label count does not match design run count")
     report = []
     for run_label, design, functional in zip(labels, design_runs, functional_paths):
+        if not np.isfinite(design).all():
+            raise ValueError(f"run {run_label}: design contains NaN or Inf")
+        if not np.isin(design, (0, 1)).all():
+            raise ValueError(f"run {run_label}: design is not binary")
+        if np.any(np.count_nonzero(design, axis=1) > 1):
+            raise ValueError(
+                f"run {run_label}: design has multiple active conditions in one TR"
+            )
+        events = int(np.count_nonzero(design))
+        if (
+            expected_events_per_run is not None
+            and events != expected_events_per_run
+        ):
+            raise ValueError(
+                f"run {run_label}: design has {events} events but the configured "
+                f"paradigm expects {expected_events_per_run}"
+            )
         image = nib.load(str(functional))
         if len(image.shape) != 4:
             raise ValueError(f"functional run is not 4D: {functional}")
@@ -103,7 +121,7 @@ def validate_design_alignment(
                 "drop_last_trs": drop_last_trs,
                 "design_rows": int(design.shape[0]),
                 "conditions": int(design.shape[1]),
-                "events": int(np.count_nonzero(design)),
+                "events": events,
             }
         )
     return report

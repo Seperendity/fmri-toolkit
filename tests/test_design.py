@@ -2,6 +2,7 @@ from pathlib import Path
 
 import nibabel as nib
 import numpy as np
+import pytest
 
 from fmri_pipeline.design import (
     load_design_runs,
@@ -31,8 +32,26 @@ def test_design_alignment_and_inactive_condition_removal(tmp_path: Path):
             nib.Nifti1Image(np.zeros((2, 2, 2, 7), dtype=np.float32), np.eye(4)), path
         )
         paths.append(path)
-    report = validate_design_alignment(runs, paths, drop_last_trs=2)
+    report = validate_design_alignment(
+        runs,
+        paths,
+        drop_last_trs=2,
+        expected_events_per_run=1,
+    )
     assert [row["design_rows"] for row in report] == [5, 5]
+
+    with pytest.raises(ValueError, match="expects 2"):
+        validate_design_alignment(
+            runs, paths, drop_last_trs=2, expected_events_per_run=2
+        )
+    nonbinary = [run.copy() for run in runs]
+    nonbinary[0][0, 1] = 0.5
+    with pytest.raises(ValueError, match="not binary"):
+        validate_design_alignment(nonbinary, paths, drop_last_trs=2)
+    overlapping = [run.copy() for run in runs]
+    overlapping[0][0, 0] = 1
+    with pytest.raises(ValueError, match="multiple active conditions"):
+        validate_design_alignment(overlapping, paths, drop_last_trs=2)
 
 
 def test_trial_keep_mask_matches_repository_rule():

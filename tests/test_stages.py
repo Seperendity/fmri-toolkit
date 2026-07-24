@@ -164,6 +164,7 @@ def test_glmsingle_validates_inputs_and_writes_execution_qc(
         "selected_run_indices": [0],
         "drop_inactive_conditions": False,
     }
+    data["beta_extraction"]["stimuli_per_run"] = 2
     data["glm"]["options"] = {
         "wantlibrary": True,
         "wantglmdenoise": True,
@@ -615,6 +616,7 @@ def test_surface_first_glmsingle_runs_lh_then_rh_on_unsmoothed_float64(
         "selected_run_indices": [0],
         "drop_inactive_conditions": False,
     }
+    data["beta_extraction"]["stimuli_per_run"] = 2
     surface_run = (
         Path(data["outputs"]["surface_dir"])
         / "functional"
@@ -701,6 +703,7 @@ def test_surface_first_glmsingle_recovers_typeb_when_typed_is_missing(
         "selected_run_indices": [0],
         "drop_inactive_conditions": False,
     }
+    data["beta_extraction"]["stimuli_per_run"] = 2
     surface_run = (
         Path(data["outputs"]["surface_dir"])
         / "functional/sub-01/ses-01/run-01"
@@ -789,6 +792,8 @@ def test_surface_first_finalize_uses_both_typeb_files_if_one_typed_is_missing(
             "betasmd": np.full((4, 1, 1, 6), value, dtype=np.float32),
             "meanvol": np.ones((4, 1, 1), dtype=np.float32),
         }
+        payload["betasmd"][-1, ...] = np.nan
+        payload["meanvol"][-1, ...] = 0
         np.save(root / "TYPEB_FITHRF.npy", payload)
         if hemi == "lh":
             typed = dict(payload)
@@ -814,8 +819,12 @@ def test_surface_first_finalize_uses_both_typeb_files_if_one_typed_is_missing(
     output_root = Path(data["outputs"]["surface_dir"]) / "full" / "sub-01"
     lh = output_root / "lh.betas_session01.fs5.nii.gz"
     rh_sm = output_root / "rh.betas_session01.fs5_sm.nii.gz"
-    assert np.allclose(nib.load(str(lh)).get_fdata(), 11)
-    assert np.allclose(nib.load(str(rh_sm)).get_fdata(), 22)
+    lh_data = nib.load(str(lh)).get_fdata()
+    rh_data = nib.load(str(rh_sm)).get_fdata()
+    assert np.allclose(lh_data[:3], 11)
+    assert np.allclose(rh_data[:3], 22)
+    assert np.isnan(lh_data[-1]).all()
+    assert np.isnan(rh_data[-1]).all()
     assert len(runner.calls) == 2
     assert all(call[call.index("--fwhm") + 1] == "4.0" for call in runner.calls)
     assert lh in outputs and rh_sm in outputs
@@ -824,6 +833,10 @@ def test_surface_first_finalize_uses_both_typeb_files_if_one_typed_is_missing(
     )
     assert report["model_source"] == "TYPEB_FITHRF.npy"
     assert report["fallback_applied_to_both_hemispheres"] is True
+    for hemi_report in report["hemispheres"]:
+        assert hemi_report["nonfinite_background_values_preserved"] > 0
+        assert hemi_report["nonfinite_values_after_smoothing"] > 0
+        assert hemi_report["finite_after_smoothing"] is False
 
 
 def test_volume_to_surface_overwrite_rebuilds_all_outputs_and_masks(
@@ -934,9 +947,12 @@ def test_volume_to_surface_overwrite_rebuilds_all_outputs_and_masks(
         assert np.allclose(nib.load(smooth).get_fdata(), 1)
 
 
-@pytest.mark.parametrize("mode", ["volume_first", "surface_first"])
+@pytest.mark.parametrize(
+    ("mode", "use_typeb"),
+    [("volume_first", False), ("volume_first", True), ("surface_first", False)],
+)
 def test_mask_betas_preserves_legacy_full_output_layout(
-    tmp_path: Path, mode: str
+    tmp_path: Path, mode: str, use_typeb: bool
 ):
     data = minimal_config(tmp_path)
     data["glm"]["mode"] = mode
@@ -961,11 +977,18 @@ def test_mask_betas_preserves_legacy_full_output_layout(
         surface = Path(data["outputs"]["surface_dir"]) / "full" / "sub-01"
         filename = "{hemi}.betas_session01.fs5_sm.nii.gz"
     else:
+        glm_model = "betas_fithrf"
+        if use_typeb:
+            glm_root = Path(data["outputs"]["glm_dir"]) / "sub-01" / "ses-01"
+            glm_root.mkdir(parents=True)
+            np.save(glm_root / "TYPEB_FITHRF.npy", {"betasmd": np.zeros(1)})
+        else:
+            glm_model = "betas_fithrf_GLMdenoise_RR"
         surface = (
             Path(data["outputs"]["surface_dir"])
             / "sub-01"
             / "fsaverage5"
-            / "betas_fithrf_GLMdenoise_RR"
+            / glm_model
         )
         filename = "{hemi}.betas_session01.fs5.sm.nii.gz"
     surface.mkdir(parents=True)

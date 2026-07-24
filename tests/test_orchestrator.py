@@ -140,6 +140,9 @@ def test_run_glm_sessions_orders_sessions_and_accumulates_offsets(
                 "session": session,
                 "acquisition_time": f"2025010{index}120000000000",
                 "config": str(config_path),
+                "has_t1": index == 1,
+                "anatomy_source_session": "ses-01",
+                "runs": ["01", "02"],
             }
         )
     batch = tmp_path / "batch.yaml"
@@ -163,6 +166,7 @@ def test_run_glm_sessions_orders_sessions_and_accumulates_offsets(
         "fmri_pipeline.cli._config_with_auto_runs", lambda config: config
     )
     captured = []
+    fail_first = False
 
     class FakeOrchestrator:
         def __init__(self, config):
@@ -172,6 +176,8 @@ def test_run_glm_sessions_orders_sessions_and_accumulates_offsets(
         def run(self, **kwargs):
             assert kwargs["target_stage"] == "mask_betas"
             assert kwargs["start_stage"] == "validate_design"
+            if fail_first and self.config.data["selection"]["sessions"][0] == "ses-01":
+                raise RuntimeError("synthetic first-session failure")
             return kwargs["run_id"]
 
         def close(self):
@@ -200,6 +206,25 @@ def test_run_glm_sessions_orders_sessions_and_accumulates_offsets(
     assert report["results"][0]["end_stim_idx"] == 3
     assert report["results"][1]["start_stim_idx"] == 4
     assert report["results"][1]["end_stim_idx"] == 7
+
+    captured.clear()
+    fail_first = True
+    result = _run_glm_sessions(
+        SimpleNamespace(
+            batch=str(batch),
+            subject="sub-01",
+            sessions="01,02",
+            force=None,
+            continue_on_error=True,
+        )
+    )
+    assert result == 2
+    assert [
+        config.data["beta_extraction"]["start_stim_idx"] for config in captured
+    ] == [0, 0]
+    report = json.loads((tmp_path / "batch_glm_sessions.json").read_text())
+    assert [item["status"] for item in report["results"]] == ["failed", "completed"]
+    assert report["results"][1]["start_stim_idx"] == 0
 
 
 def test_cli_exposes_batch_and_pending_design_workflow():
@@ -371,7 +396,34 @@ def test_downstream_fingerprints_track_glm_and_surface_inputs(tmp_path: Path):
     assert _stage_input_fingerprint(config, "mask_betas") != first_mask
 
 
+def test_volume_first_typeb_mask_fingerprint_tracks_fallback_surface(
+    tmp_path: Path,
+):
+    data = minimal_config(tmp_path)
+    glm = (
+        Path(data["outputs"]["glm_dir"])
+        / "sub-01"
+        / "ses-01"
+        / "TYPEB_FITHRF.npy"
+    )
+    glm.parent.mkdir(parents=True)
+    glm.write_bytes(b"typeb")
+    surface = (
+        Path(data["outputs"]["surface_dir"])
+        / "sub-01"
+        / "fsaverage5"
+        / "betas_fithrf"
+        / "lh.betas_session01.fs5.sm.nii.gz"
+    )
+    surface.parent.mkdir(parents=True)
+    surface.write_bytes(b"first-typeb-surface")
+    config = PipelineConfig.from_dict(data)
+    first = _stage_input_fingerprint(config, "mask_betas")
+    surface.write_bytes(b"second-typeb-surface")
+    assert _stage_input_fingerprint(config, "mask_betas") != first
+
 def test_surface_first_fingerprints_track_projected_bold_and_hemisphere_glm(
+
     tmp_path: Path,
 ):
     data = minimal_config(tmp_path)

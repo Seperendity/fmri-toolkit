@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pytest
 import yaml
 
 from fmri_pipeline.batch import (
@@ -50,6 +51,22 @@ def _series(tmp_path: Path, *, t1: bool) -> list:
 def _candidate(path: Path, timestamp: str, *, t1: bool) -> SessionCandidate:
     path.mkdir(parents=True)
     return SessionCandidate(path, _series(path, t1=t1), timestamp, "test")
+
+
+def _build_batch(tmp_path, candidates, name="batch", **overrides):
+    parameters = {
+        "data_root": tmp_path / "raw",
+        "workdir": tmp_path / "workdirs" / name,
+        "subject": "sub-05",
+        "candidates": candidates,
+        "design_root": None,
+        "selected_runs": None,
+        "dataset_id": "visual-study",
+        "authors": ["Researcher"],
+        "freesurfer_subject": "sub05",
+    }
+    parameters.update(overrides)
+    return build_batch_plan(**parameters)
 
 
 def test_session_time_prefers_dicom_metadata_and_falls_back_to_directory(tmp_path):
@@ -129,6 +146,136 @@ def test_batch_plan_orders_sessions_reuses_t1_and_allows_pending_design(tmp_path
     )
 
 
+def test_batch_plan_requires_one_t1_in_ses01_and_none_later(tmp_path):
+    data_root = tmp_path / "raw"
+
+    missing = _candidate(
+        data_root / "missing_20250607_120000",
+        "20250607120000000000",
+        t1=False,
+    )
+    with pytest.raises(ValueError, match="exactly one T1w series in ses-01"):
+        _build_batch(tmp_path, [missing], "missing-t1")
+
+    first = _candidate(
+        data_root / "valid_20250607_120000",
+        "20250607120000000000",
+        t1=True,
+    )
+    duplicate_t1 = SessionCandidate(
+        source_dir=first.source_dir,
+        series=[*first.series, first.series[-1]],
+        acquisition_time=first.acquisition_time,
+        time_source=first.time_source,
+    )
+    with pytest.raises(ValueError, match="exactly one T1w series in ses-01"):
+        _build_batch(tmp_path, [duplicate_t1], "duplicate-t1")
+
+    later = _candidate(
+        data_root / "extra_t1_20250608_120000",
+        "20250608120000000000",
+        t1=True,
+    )
+    with pytest.raises(ValueError, match="allows T1w only in ses-01"):
+        _build_batch(tmp_path, [first, later], "later-t1")
+
+
+def test_batch_plan_requires_ses01_override_and_registration_run(tmp_path):
+    data_root = tmp_path / "raw"
+    first = _candidate(
+        data_root / "valid_20250607_120000",
+        "20250607120000000000",
+        t1=True,
+    )
+    second = _candidate(
+        data_root / "valid_20250608_120000",
+        "20250608120000000000",
+        t1=False,
+    )
+
+    with pytest.raises(ValueError, match="requires anatomy_session ses-01"):
+        _build_batch(
+            tmp_path,
+            [first, second],
+            "wrong-anatomy",
+            anatomy_session="ses-02",
+        )
+
+    first_bold = first.series[0]
+    second_bold = DicomSeries(
+        **{
+            **first_bold.__dict__,
+            "series_number": first_bold.series_number + 1,
+            "json_path": str(first.source_dir / "bold2.json"),
+        }
+    )
+    two_run_first = SessionCandidate(
+        source_dir=first.source_dir,
+        series=[*first.series, second_bold],
+        acquisition_time=first.acquisition_time,
+        time_source=first.time_source,
+    )
+    with pytest.raises(ValueError, match="run-01 must be selected"):
+        _build_batch(
+            tmp_path,
+            [two_run_first, second],
+            "missing-registration-run",
+            selected_runs=["02"],
+        )
+
+
+def test_load_batch_rejects_protocol_field_tampering(tmp_path):
+    batch = {
+        "schema_version": 1,
+        "anatomy_session": "ses-01",
+        "sessions": [
+            {
+                "session": "ses-01",
+                "acquisition_time": "20250607120000000000",
+                "has_t1": True,
+                "anatomy_source_session": "ses-01",
+                "runs": ["01"],
+            },
+            {
+                "session": "ses-02",
+                "acquisition_time": "20250608120000000000",
+                "has_t1": False,
+                "anatomy_source_session": "ses-01",
+                "runs": ["01"],
+            },
+        ],
+    }
+    path = tmp_path / "batch.yaml"
+
+    def assert_invalid(payload, match):
+        path.write_text(yaml.safe_dump(payload), encoding="utf-8")
+        with pytest.raises(ValueError, match=match):
+            load_batch(path)
+
+    path.write_text(yaml.safe_dump(batch), encoding="utf-8")
+    assert load_batch(path)["anatomy_session"] == "ses-01"
+
+    invalid = json.loads(json.dumps(batch))
+    invalid["anatomy_session"] = "ses-02"
+    assert_invalid(invalid, "anatomy_session must be ses-01")
+
+    invalid = json.loads(json.dumps(batch))
+    invalid["sessions"][0]["has_t1"] = False
+    assert_invalid(invalid, "ses-01 must record exactly one")
+
+    invalid = json.loads(json.dumps(batch))
+    invalid["sessions"][1]["has_t1"] = True
+    assert_invalid(invalid, "after ses-01 must record has_t1=false")
+
+    invalid = json.loads(json.dumps(batch))
+    invalid["sessions"][1]["anatomy_source_session"] = "ses-02"
+    assert_invalid(invalid, "use ses-01 as anatomy_source_session")
+
+    invalid = json.loads(json.dumps(batch))
+    invalid["sessions"][0]["runs"] = ["02"]
+    assert_invalid(invalid, "must select run-01")
+
+
 def test_attach_designs_updates_pending_batch_configs(tmp_path):
     data_root = tmp_path / "raw"
     candidate = _candidate(
@@ -147,8 +294,8 @@ def test_attach_designs_updates_pending_batch_configs(tmp_path):
     )
     design_root = tmp_path / "design"
     design_root.mkdir()
-    design = np.zeros((1, 1, 332, 105), dtype=np.float32)
-    for index in range(105):
+    design = np.zeros((1, 1, 332, 63), dtype=np.float32)
+    for index in range(63):
         design[0, 0, index, index] = 1
     np.save(design_root / "ses-01.npy", design)
     batch = yaml.safe_load(batch_path.read_text())
@@ -170,6 +317,7 @@ def test_attach_designs_updates_pending_batch_configs(tmp_path):
     config = PipelineConfig.from_file(batch["sessions"][0]["config"])
     assert not config.design_pending
     assert config.data["glm"]["drop_last_trs"] == 2
+    assert config.data["beta_extraction"]["stimuli_per_run"] == 63
     assert config.data["glm"]["design"]["path"].endswith("ses-01.npy")
 
 

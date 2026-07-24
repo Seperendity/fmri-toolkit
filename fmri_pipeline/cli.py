@@ -291,27 +291,27 @@ def _run_glm_sessions(args: argparse.Namespace) -> int:
         )
 
     resolved = []
-    next_stimulus = 0
     for session in requested:
         config = _config_with_auto_runs(
             PipelineConfig.from_file(Path(items[session]["config"]))
         )
-        data = copy.deepcopy(config.data)
-        data["beta_extraction"]["start_stim_idx"] = next_stimulus
-        config = PipelineConfig(data, config.source)
-        config.validate_schema()
-        extraction = data["beta_extraction"]
+        extraction = config.data["beta_extraction"]
         keep = trial_keep_mask(
-            len(data["selection"]["runs"]),
+            len(config.data["selection"]["runs"]),
             int(extraction["stimuli_per_run"]),
             extraction["remove_every_n"],
         )
-        stop_stimulus = next_stimulus + int(keep.sum())
-        resolved.append((session, config, next_stimulus, stop_stimulus))
-        next_stimulus = stop_stimulus
+        resolved.append((session, config, int(keep.sum())))
 
     results = []
-    for session, config, start_stimulus, stop_stimulus in resolved:
+    next_stimulus = 0
+    for session, base_config, kept_stimuli in resolved:
+        start_stimulus = next_stimulus
+        stop_stimulus = start_stimulus + kept_stimuli
+        data = copy.deepcopy(base_config.data)
+        data["beta_extraction"]["start_stim_idx"] = start_stimulus
+        config = PipelineConfig(data, base_config.source)
+        config.validate_schema()
         orchestrator = Orchestrator(config)
         run_id = f"{subject}-{session}-glm"
         try:
@@ -321,6 +321,7 @@ def _run_glm_sessions(args: argparse.Namespace) -> int:
                 run_id=run_id,
                 force_stage=args.force,
             )
+            next_stimulus = stop_stimulus
             results.append(
                 {
                     "session": session,
@@ -509,7 +510,10 @@ def build_parser() -> argparse.ArgumentParser:
     plan_batch.add_argument("--dataset-id")
     plan_batch.add_argument("--author", action="append", default=[])
     plan_batch.add_argument("--freesurfer-subject")
-    plan_batch.add_argument("--anatomy-session")
+    plan_batch.add_argument(
+        "--anatomy-session",
+        help="fixed acquisition protocol requires ses-01 when specified",
+    )
     plan_batch.add_argument("--slice-timing-file")
     plan_batch.set_defaults(handler=_plan_batch)
 

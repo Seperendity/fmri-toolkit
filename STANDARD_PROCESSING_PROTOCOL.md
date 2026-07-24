@@ -47,9 +47,10 @@ DATA_ROOT/
 - Siemens 双回波 GRE 场图：magnitude1、magnitude2、phasediff。
 - 明确的 DICOM source directory 和可核对的 series metadata。
 
-当前研究约定仅 `ses-01` 含 T1w。规划器选择按时间最早且检测到 T1 的 session 为
-`anatomy_session`；默认数据应核对为 `ses-01`。该 session 执行 T1 BET/FAST，后续
-session 复用它的 T1 和结构像派生物，但场图与功能数据仍按 session 独立处理。
+当前研究协议要求且仅允许 `ses-01` 含一个 T1w。规划器会验证时间最早的 session
+恰有一个 T1w、后续 session 均无 T1w，并固定 `anatomy_session: ses-01`；违反时立即
+停止。`ses-01` 执行 T1 BET/FAST，后续 session 复用它的 T1 和结构像派生物，但场图
+与功能数据仍按 session 独立处理。
 
 每个被试还需提供可用于 bbregister 的既有 FreeSurfer subject 映射。不得根据匿名
 目录名自行推断被试身份。
@@ -64,7 +65,8 @@ session 复用它的 T1 和结构像派生物，但场图与功能数据仍按 s
 当前范式检查：
 
 - 值必须为 0/1，且每个 TR 最多一个 active condition。
-- 每个 run 应有 105 个事件。
+- 每个 run 的事件数由当前范式设计矩阵推导；同一 session 的 run 必须一致。例如旧范式
+  为 105，新范式可以为 63，并写入 `beta_extraction.stimuli_per_run`。
 - `selected_run_indices` 固定为 BIDS run 编号减 1，例如 runs=`01 03` 对应
   `[0, 2]`。
 - `drop_last_trs = BOLD volumes - design rows`，各 run 必须可由同一个非负整数表达。
@@ -114,7 +116,7 @@ fmri-agent plan-batch \
 - `--design-root <DIR>`：规划时自动匹配已有设计。
 - `--runs 01 02 ...`：显式选择每个 session 都存在的 runs；省略时逐 session
   使用检测到的全部 BOLD series。
-- `--anatomy-session ses-XX`：只有自动选择不符合已确认采集事实时使用。
+- `--anatomy-session ses-01`：可显式声明固定协议；其他 session 值会被拒绝。
 
 规划器为每个 session 生成：
 
@@ -184,7 +186,7 @@ fmri-agent run-batch \
   --stage anat_fieldmap
 ```
 
-`anatomy_session` 固定步骤：
+`ses-01` anatomy 固定步骤：
 
 1. T1 BET：`bet2 -f 0.5`。
 2. FAST：`fast -B -I 10 -l 10`。

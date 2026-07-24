@@ -22,6 +22,11 @@ from .discovery import (
     manifest_payload,
 )
 from .orchestrator import Orchestrator, dry_run, selected_stages
+from .protocol import (
+    PROTOCOL_ANATOMY_SESSION,
+    PROTOCOL_REGISTRATION_RUN,
+    PROTOCOL_REGISTRATION_SESSION,
+)
 
 
 @dataclass(frozen=True)
@@ -232,27 +237,31 @@ def build_batch_plan(
         (f"ses-{index:02d}", candidate)
         for index, candidate in enumerate(ordered, start=1)
     ]
+    anatomy_label = PROTOCOL_ANATOMY_SESSION
     if anatomy_session is not None:
-        anatomy_label = _canonical_label(anatomy_session, "ses")
-        matches = [
-            candidate
-            for session, candidate in labeled
-            if session == anatomy_label
-            and any(item.kind == "t1w" for item in candidate.series)
-        ]
-        if len(matches) != 1:
+        requested_anatomy = _canonical_label(anatomy_session, "ses")
+        if requested_anatomy != anatomy_label:
             raise ValueError(
-                f"requested anatomy session {anatomy_label} does not contain one detected T1"
+                "the acquisition protocol requires anatomy_session ses-01; "
+                f"received {requested_anatomy}"
             )
-    else:
-        anatomy_candidates = [
-            session
-            for session, candidate in labeled
-            if any(item.kind == "t1w" for item in candidate.series)
-        ]
-        if not anatomy_candidates:
-            raise ValueError("no T1 series was detected in any batch session")
-        anatomy_label = anatomy_candidates[0]
+
+    first_t1_count = sum(item.kind == "t1w" for item in labeled[0][1].series)
+    if first_t1_count != 1:
+        raise ValueError(
+            "the acquisition protocol requires exactly one T1w series in ses-01; "
+            f"found {first_t1_count} in {labeled[0][1].source_dir}"
+        )
+    later_t1_sessions = [
+        session
+        for session, candidate in labeled[1:]
+        if any(item.kind == "t1w" for item in candidate.series)
+    ]
+    if later_t1_sessions:
+        raise ValueError(
+            "the acquisition protocol allows T1w only in ses-01; found T1w in "
+            + ", ".join(later_t1_sessions)
+        )
 
     anatomy_work = work / anatomy_label
     anatomy_t1 = (
@@ -304,6 +313,13 @@ def build_batch_plan(
         )
         # Match the original subject-level preprocessing tree shared by sessions.
         config.data["outputs"]["workdir"] = str(work)
+        if (
+            session == PROTOCOL_REGISTRATION_SESSION
+            and PROTOCOL_REGISTRATION_RUN not in config.data["selection"]["runs"]
+        ):
+            raise ValueError(
+                "ses-01/run-01 must be selected to generate shared bbregister outputs"
+            )
         config.data["outputs"]["preproc_dir"] = str(shared_preproc)
         config.data["review"]["notes"].append(
             f"Batch assigned {session} from {candidate.time_source}: "
@@ -369,8 +385,35 @@ def load_batch(path: Path) -> Dict[str, object]:
         raise ValueError("batch session acquisition times are missing")
     if timestamps != sorted(timestamps) or len(set(timestamps)) != len(timestamps):
         raise ValueError("batch session acquisition times must be unique and ascending")
-    if payload.get("anatomy_session") not in labels:
-        raise ValueError("batch anatomy_session is not present in sessions")
+    if payload.get("anatomy_session") != PROTOCOL_ANATOMY_SESSION:
+        raise ValueError(
+            "batch anatomy_session must be ses-01 under the acquisition protocol"
+        )
+    if sessions[0].get("has_t1") is not True:
+        raise ValueError("batch ses-01 must record exactly one detected T1w series")
+    later_t1_sessions = [
+        item["session"] for item in sessions[1:] if item.get("has_t1") is not False
+    ]
+    if later_t1_sessions:
+        raise ValueError(
+            "batch sessions after ses-01 must record has_t1=false: "
+            + ", ".join(later_t1_sessions)
+        )
+    invalid_anatomy_sources = [
+        item["session"]
+        for item in sessions
+        if item.get("anatomy_source_session") != PROTOCOL_ANATOMY_SESSION
+    ]
+    if invalid_anatomy_sources:
+        raise ValueError(
+            "all batch sessions must use ses-01 as anatomy_source_session: "
+            + ", ".join(invalid_anatomy_sources)
+        )
+    first_runs = sessions[0].get("runs")
+    if not isinstance(first_runs, list) or PROTOCOL_REGISTRATION_RUN not in first_runs:
+        raise ValueError(
+            "batch ses-01 must select run-01 to generate shared bbregister outputs"
+        )
     return payload
 
 
@@ -455,6 +498,9 @@ def _attach_design(config_path: Path, design_path: Path) -> Dict[str, object]:
         "drop_inactive_conditions": False,
     }
     data["glm"]["drop_last_trs"] = inferred
+    data["beta_extraction"]["stimuli_per_run"] = info[
+        "inferred_stimuli_per_run"
+    ]
     data["review"]["parameters"]["/glm/design"] = {
         "source": "attach_design",
         "status": status,
@@ -522,11 +568,7 @@ def run_batch(
         raise ValueError(
             "batch session order is not confirmed; run confirm-batch first"
         )
-    anatomy_session = payload["anatomy_session"]
-    sessions = sorted(
-        payload["sessions"],
-        key=lambda item: (item["session"] != anatomy_session, item["session"]),
-    )
+    sessions = payload["sessions"]
     results = []
     for item in sessions:
         config = PipelineConfig.from_file(item["config"])

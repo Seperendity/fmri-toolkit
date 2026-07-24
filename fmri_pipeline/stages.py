@@ -27,6 +27,10 @@ from .design import (
     trial_keep_mask,
     validate_design_alignment,
 )
+from .protocol import (
+    PROTOCOL_REGISTRATION_RUN,
+    PROTOCOL_REGISTRATION_SESSION,
+)
 from .state import StateStore
 
 
@@ -588,7 +592,10 @@ def preprocess_func(ctx: StageContext) -> List[Path]:
         register_downsampled_param,
     ]
     selected_runs = ctx.config.data["selection"]["runs"]
-    registration_driver_selected = ctx.session == "ses-01" and "01" in selected_runs
+    registration_driver_selected = (
+        ctx.session == PROTOCOL_REGISTRATION_SESSION
+        and PROTOCOL_REGISTRATION_RUN in selected_runs
+    )
     if not registration_driver_selected:
         _require(
             registration_outputs,
@@ -748,7 +755,10 @@ def preprocess_func(ctx: StageContext) -> List[Path]:
                 ]
             )
 
-        registration_driver = ctx.session == "ses-01" and run == "01"
+        registration_driver = (
+            ctx.session == PROTOCOL_REGISTRATION_SESSION
+            and run == PROTOCOL_REGISTRATION_RUN
+        )
         if registration_driver and (
             not register.exists() or not init_register.exists() or ctx.overwrite
         ):
@@ -888,6 +898,9 @@ def validate_design(ctx: StageContext) -> List[Path]:
         functional,
         int(ctx.config.data["glm"]["drop_last_trs"]),
         run_labels=ctx.config.data["selection"]["runs"],
+        expected_events_per_run=int(
+            ctx.config.data["beta_extraction"]["stimuli_per_run"]
+        ),
     )
     path = Path(ctx.outputs["qc_dir"]) / "design_validation.json"
     return [
@@ -1260,6 +1273,9 @@ def _glmsingle_surface(ctx: StageContext) -> List[Path]:
             functional,
             int(config["drop_last_trs"]),
             run_labels=runs,
+            expected_events_per_run=int(
+                ctx.config.data["beta_extraction"]["stimuli_per_run"]
+            ),
         )
     tr, input_report = _validate_glm_inputs(
         ctx, design_runs, functional_by_hemi[hemispheres[0]]
@@ -1402,6 +1418,9 @@ def glmsingle(ctx: StageContext) -> List[Path]:
         functional,
         int(config["drop_last_trs"]),
         run_labels=ctx.config.data["selection"]["runs"],
+        expected_events_per_run=int(
+            ctx.config.data["beta_extraction"]["stimuli_per_run"]
+        ),
     )
     tr, input_report = _validate_glm_inputs(ctx, design_runs, functional)
 
@@ -1599,12 +1618,8 @@ def _finalize_surface_glm(ctx: StageContext) -> List[Path]:
             raise ValueError(
                 f"{hemi} GLMsingle betas have invalid non-background values"
             )
-        # GLMsingle leaves NaNs at zero-signal background vertices. Replace only
-        # those validated background values before smoothing so they cannot
-        # propagate into valid cortex; non-background nonfinite values fail above.
-        nonfinite_values_replaced = int((~np.isfinite(betas)).sum())
-        if nonfinite_values_replaced:
-            betas = np.nan_to_num(betas, copy=True)
+        # Preserve GLMsingle background values exactly as historical smooth_fs.py.
+        nonfinite_values_preserved = int((~np.isfinite(betas)).sum())
 
         raw = _legacy_surface_beta_path(ctx, hemi, smoothed=False)
         smooth = _legacy_surface_beta_path(ctx, hemi, smoothed=True)
@@ -1630,10 +1645,11 @@ def _finalize_surface_glm(ctx: StageContext) -> List[Path]:
                 ]
             )
         smoothed = _surface_array(smooth)
-        if smoothed.shape[1] != expected_trials or not np.isfinite(smoothed).all():
+        if smoothed.shape[1] != expected_trials:
             raise ValueError(
                 f"{hemi} smoothed beta output is invalid: {smoothed.shape}"
             )
+        smoothed_nonfinite_values = int((~np.isfinite(smoothed)).sum())
         artifacts.extend([raw, smooth])
         rows.append(
             {
@@ -1646,10 +1662,9 @@ def _finalize_surface_glm(ctx: StageContext) -> List[Path]:
                 "nonfinite_background_vertices_before_smoothing": int(
                     nonfinite.sum()
                 ),
-                "nonfinite_background_values_replaced_with_zero": (
-                    nonfinite_values_replaced
-                ),
-                "finite_after_smoothing": True,
+                "nonfinite_background_values_preserved": nonfinite_values_preserved,
+                "nonfinite_values_after_smoothing": smoothed_nonfinite_values,
+                "finite_after_smoothing": smoothed_nonfinite_values == 0,
             }
         )
 
@@ -1906,6 +1921,15 @@ def mask_betas(ctx: StageContext) -> List[Path]:
             for hemi in hemispheres
         ]
     else:
+        glm_output = Path(ctx.outputs["glm_dir"]) / ctx.subject / ctx.session
+        glm_file = _preferred_glm_output(
+            glm_output, ctx.config.data["glm"]["fallback_model"]
+        )
+        glm_name = (
+            "betas_fithrf_GLMdenoise_RR"
+            if glm_file.name == "TYPED_FITHRF_GLMDENOISE_RR.npy"
+            else "betas_fithrf"
+        )
         surface = Path(ctx.outputs["surface_dir"]) / ctx.subject / space / glm_name
         surface_paths = [
             surface

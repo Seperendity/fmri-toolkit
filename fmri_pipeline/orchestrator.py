@@ -212,6 +212,18 @@ def _stage_input_fingerprint(config: PipelineConfig, stage: str) -> str:
         space = config.data["surface"]["space"]
         suffix = "fs5" if space == "fsaverage5" else "fs"
         mask_template = config.data["surface"]["mask"]
+        volume_glm_name = "betas_fithrf_GLMdenoise_RR"
+        if mode == "volume_first":
+            glm_output = Path(outputs["glm_dir"]) / subject / session
+            typed = glm_output / "TYPED_FITHRF_GLMDENOISE_RR.npy"
+            typeb = glm_output / "TYPEB_FITHRF.npy"
+            if (
+                not typed.exists()
+                and config.data["glm"]["fallback_model"]
+                == "typeb_if_typed_missing"
+                and typeb.exists()
+            ):
+                volume_glm_name = "betas_fithrf"
         for hemi in hemispheres:
             if mode == "surface_first":
                 beta = (
@@ -225,7 +237,7 @@ def _stage_input_fingerprint(config: PipelineConfig, stage: str) -> str:
                     Path(outputs["surface_dir"])
                     / subject
                     / space
-                    / "betas_fithrf_GLMdenoise_RR"
+                    / volume_glm_name
                     / f"{hemi}.betas_session{session_label}.{suffix}.sm.nii.gz"
                 )
             content_paths.extend([beta, Path(mask_template.format(hemi=hemi))])

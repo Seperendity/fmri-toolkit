@@ -210,6 +210,7 @@ def _inspect_design(
         "timepoints": None,
         "conditions": None,
         "events_per_run": None,
+        "inferred_stimuli_per_run": None,
         "issues": [],
         "inferred_drop_last_trs": None,
     }
@@ -236,6 +237,14 @@ def _inspect_design(
     result["conditions"] = int(runs.shape[2])
     events_per_run = [int(np.count_nonzero(run)) for run in runs]
     result["events_per_run"] = events_per_run
+    if events_per_run and len(set(events_per_run)) == 1 and events_per_run[0] > 0:
+        result["inferred_stimuli_per_run"] = events_per_run[0]
+    elif not events_per_run or any(events <= 0 for events in events_per_run):
+        result["issues"].append("each design run must contain at least one event")
+    else:
+        result["issues"].append(
+            "design runs have inconsistent event counts; configure a uniform paradigm"
+        )
     if runs.shape[0] != detected_runs:
         result["issues"].append(
             f"design has {runs.shape[0]} runs but DICOM discovery found {detected_runs}"
@@ -246,8 +255,6 @@ def _inspect_design(
         result["issues"].append("design is not binary")
     if np.any(np.count_nonzero(runs, axis=2) > 1):
         result["issues"].append("design has overlapping conditions within a TR")
-    if any(events != 105 for events in events_per_run):
-        result["issues"].append("each design run must contain 105 events")
     if dicom_volumes is not None:
         result["inferred_drop_last_trs"] = dicom_volumes - int(runs.shape[1])
         if result["inferred_drop_last_trs"] < 0:
@@ -323,11 +330,13 @@ def build_sample_plan(
             "timepoints": None,
             "conditions": None,
             "events_per_run": None,
+            "inferred_stimuli_per_run": None,
             "issues": ["design matrix is pending"],
             "inferred_drop_last_trs": None,
         }
     )
     inferred_drop = design_info["inferred_drop_last_trs"]
+    inferred_stimuli_per_run = design_info["inferred_stimuli_per_run"]
 
     dcm_config = work / "dcm2bids_config.json"
     write_dcm2bids_config(dcm_config)
@@ -443,7 +452,7 @@ def build_sample_plan(
             "filename_style": "legacy_underscore",
         },
         "beta_extraction": {
-            "stimuli_per_run": 105,
+            "stimuli_per_run": inferred_stimuli_per_run or 105,
             "remove_every_n": 21,
             "start_stim_idx": 0,
         },
@@ -550,7 +559,9 @@ def build_sample_plan(
                     else "BOLD source-directory counts are missing or inconsistent."
                 ),
                 (
-                    f"Design shape: {design_info['shape']}; inferred drop_last_trs: {inferred_drop}."
+                    f"Design shape: {design_info['shape']}; inferred drop_last_trs: "
+                    f"{inferred_drop}; inferred stimuli_per_run: "
+                    f"{inferred_stimuli_per_run}."
                 ),
             ],
             "candidates": additional_sources,
