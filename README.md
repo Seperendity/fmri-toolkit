@@ -1,15 +1,31 @@
 # fMRI Toolkit
 
-[![Python 3.9+](https://img.shields.io/badge/python-3.9.21-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![FreeSurfer](https://img.shields.io/badge/FreeSurfer-6.0.0-green.svg)](https://surfer.nmr.mgh.harvard.edu/)
-[![FSL](https://img.shields.io/badge/FSL-6.0.5-orange.svg)](https://fsl.fmrib.ox.ac.uk/fsl/)
+[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
+[![Tested with FreeSurfer 6.0.0](https://img.shields.io/badge/tested-FreeSurfer%206.0.0-green.svg)](https://surfer.nmr.mgh.harvard.edu/)
+[![Tested with FSL 6.0.5](https://img.shields.io/badge/tested-FSL%206.0.5-orange.svg)](https://fsl.fmrib.ox.ac.uk/fsl/)
 
 面向视觉任务 fMRI 的配置驱动、可复现端到端处理工具。当前版本在保留原始处理
 脚本科学参数和核心输出行为的基础上，将分散脚本整合为可审计、可恢复，并适合
 多 session 批处理的统一流水线。
 
-核心优势：
+> [!IMPORTANT]
+> 当前版本为 `0.1.0` 研究软件。对新扫描协议、设备或被试批次，应在批量运行前完成
+> BIDS、配准、设计矩阵和 beta 输出 QC；“流程完成”不替代科学有效性审核。
+
+## 导航
+
+- [安装](#安装)
+- [快速开始](#快速开始)
+- [Multi-session 流程](#multi-session-流程)
+- [单 session 规划](#单-session-规划)
+- [输出与 QC](#输出与-qc)
+- [校验参考结果](#校验参考结果)
+- [长任务运行与故障恢复](#长任务运行与故障恢复)
+- [开发与贡献](#开发与贡献)
+- [许可证](#许可证)
+
+## 为什么使用
 
 - **配置即协议**：每个 session 的科学参数、输入选择和输出位置集中保存在
   `pipeline.yaml`，减少脚本内硬编码和人工路径错误。
@@ -38,7 +54,7 @@ flowchart LR
     rhglm --> rhbeta["RH single-trial beta"]
     lhbeta --> smooth["各半球 4 mm FWHM"]
     rhbeta --> smooth
-    smooth --> merge["LH 后 RH 拼接"] --> trials["每 run 删除按键 trial"]
+    smooth --> merge["LH 后 RH 拼接"] --> trials["按 beta_extraction 配置过滤 trial"]
     trials --> mask["nsdgeneral mask"] --> output["masked beta 与 metadata"]
     output --> qc["汇总 QC"]
 ```
@@ -48,15 +64,65 @@ subject 的预处理数据、FreeSurfer registration 和 ROI 使用共享目录�
 
 ## 安装
 
-依赖 Python 3.9+、dcm2bids/dcm2niix、FSL、FreeSurfer 和 BIDS Validator。
+### Python 包
 
 ```bash
 conda activate fmri
-python -m pip install -e .
+python -m pip install -e '.[glm]'
 fmri-agent --help
 ```
 
+开发环境使用：
+
+```bash
+python -m pip install -e '.[glm,dev]'
+```
+
 `fmri-agent` 等价于 `python -m fmri_pipeline.cli`。
+
+### 外部工具
+
+这些工具不会由 pip 安装，必须在运行环境中可用：
+
+| 工具 | 要求或已验证版本 | 用途 |
+|---|---|---|
+| Python | `>=3.9` | CLI 与 Python stages |
+| dcm2niix / dcm2bids | 可执行文件在 `PATH` | DICOM 元数据发现与 BIDS 转换 |
+| BIDS Validator | `1.15.0` | 正式 BIDS 校验 |
+| FSL | 已验证 `6.0.5` | BET、FAST、场图、运动和畸变校正 |
+| FreeSurfer | 已验证 `6.0.0` | bbregister、surface 投影与平滑 |
+| GLMsingle | 安装 `glm` extra | single-trial beta 估计 |
+
+默认运行环境预期 FSL 位于 `/usr/local/fsl`，FreeSurfer 位于
+`/usr/local/freesurfer`；不同安装位置应先确认 CLI 能正确发现工具和
+`SUBJECTS_DIR`。
+
+## 快速开始
+
+下面是推荐的 multi-session 主路径。尖括号内容必须替换成实际路径或标识：
+
+```bash
+# 1. 发现数据并生成 batch/session 配置
+fmri-agent plan-batch \
+  --data-root <SUBJECT_RAW_ROOT> \
+  --workdir <SUBJECT_WORKDIR> \
+  --subject <SUBJECT> \
+  --freesurfer-subject <FREESURFER_SUBJECT> \
+  --anatomy-session ses-01
+
+# 2. 人工检查 batch_manifest.tsv 后确认
+fmri-agent confirm-batch \
+  --batch <SUBJECT_WORKDIR>/batch.yaml \
+  --reviewer <REVIEWER>
+
+# 3. 从 DICOM/BIDS 一直运行到预处理 fMRI，停在 GLM 前
+fmri-agent run-batch \
+  --batch <SUBJECT_WORKDIR>/batch.yaml \
+  --stage preprocess_func
+```
+
+设计矩阵准备好后，使用 `attach-design`，再运行到 `mask_betas`。完整参数、QC 门和
+分步命令见下文；首次使用不要跳过配置及 `batch_manifest.tsv` 的人工检查。
 
 ## Multi-session 流程
 
@@ -173,7 +239,23 @@ fmri-agent run-batch \
 ```
 
 后续 session 如果找不到 `ses-01/run-01` 生成的 `reg_output` 会直接失败，不会自行
-生成或覆盖另一套 registration。
+生成或覆盖另一套 registration。功能预处理支持有界 run 级并发；每个 run 内部仍按
+`slicetimer -> mcflirt -> epi_reg -> applywarp -> mri_convert` 顺序执行。配置示例：
+
+```yaml
+preprocessing:
+  max_parallel_runs: 6
+execution:
+  max_cpus: 6
+```
+
+`max_parallel_runs` 默认是 `1`，且不能超过 `execution.max_cpus`。并发 worker 只写各自
+的 `run-XX` 目录和独立命令日志；`state.sqlite` 仍由主线程在全部 run 完成并通过产物
+校验后统一更新。每个 run 的命令日志位于
+`logs/preprocess_func/<SUBJECT>/<SESSION>/run-XX.commands.jsonl`，阶段完成后汇总报告写入
+`qc/preprocess_func_execution.json`。`ses-01/run-01` 是唯一会写 `reg_output` 的 worker，
+其他 run 不依赖这些 registration 完成自身的体积预处理；surface 阶段必须等待
+registration 完整。
 
 ### 4. 中断后续跑
 
@@ -236,9 +318,9 @@ fmri-agent run-batch \
 `volume_to_fs_ours_funcdata.py -> GetGLM_beta_test_typeA.py -> smooth_fs.py -> save_beta_from_fs5.py`。
 它先把每个 run 的预处理 BOLD 投影到 fsaverage5，再对 LH、RH 分别运行
 GLMsingle。GLM 使用未平滑的 `*.func.fs5.nii.gz`，不生成也不使用功能数据的
-4 mm 平滑副本。beta 估计完成后才进行 4 mm 平滑、左右半球拼接、删除按键 trial，
-最后应用 `nsdgeneral` mask。也就是说，`surface.smoothing_fwhm` 只控制 GLM 后的
-beta 平滑。
+4 mm 平滑副本。beta 估计完成后才进行 4 mm 平滑、左右半球拼接，再按
+`beta_extraction` 选择性过滤 trial，最后应用 `nsdgeneral` mask。也就是说，
+`surface.smoothing_fwhm` 只控制 GLM 后的 beta 平滑。
 
 关键配置如下。旧配置没有 `glm.mode` 时，加载后也会规范化为 `surface_first`：
 
@@ -248,7 +330,7 @@ glm:
   hemispheres: [lh, rh]                # 固定 LH 后 RH
   fallback_model: typeb_if_typed_missing
   stimdur: 3.0
-  drop_last_trs: 2
+  drop_last_trs: 0                    # 示例；必须按 BOLD volumes 与设计行数推导
   options:
     wantlibrary: true
     wantglmdenoise: true
@@ -262,7 +344,16 @@ surface:
     cortex_only: true
     smooth_before_glm: false
   filename_style: legacy_underscore
+beta_extraction:
+  stimuli_per_run: 63                 # 每个 run 的 single-trial beta 数
+  remove_every_n: null                # null 表示保留全部；历史按键 trial 可设为 21
+  start_stim_idx: 0                   # 多 session 数据集中的连续起始索引
 ```
+
+`stimuli_per_run × run 数` 必须等于 surface beta 的 trial 维度。比如 12 个 run、每 run
+63 个 trial 时应得到 756 列；若使用历史 105-trial 设计并每 21 个删除一次，则应显式设置
+`stimuli_per_run: 105` 和 `remove_every_n: 21`。配置不匹配会在 `mask_betas` 阶段失败，
+不会静默截断数据。
 
 #### 分步运行：先投影功能数据
 
@@ -309,7 +400,7 @@ GLMsingle 参数与原脚本一致：
 | `glm.design.path` | session 设计矩阵 `.npy` |
 | `glm.design.selected_run_indices` | BIDS run 到设计矩阵 run 轴的映射 |
 | `glm.stimdur` | 3.0 秒 |
-| `glm.drop_last_trs` | 每个 run 末尾删除 2 个 TR |
+| `glm.drop_last_trs` | `BOLD volumes - design rows`；由实际 session 对齐结果确定，不是固定为 2 |
 | `wantlibrary` | `1`，启用候选 HRF library |
 | `wantglmdenoise` | `1`，启用 GLMdenoise |
 | `wantfracridge` | `1`，启用 fractional ridge regression |
@@ -323,7 +414,7 @@ GLMsingle 参数与原脚本一致：
 <GLM_DIR>/GLMsingle_outputs_rhfs5/full/<SUBJECT>/func1pt8mm/<SESSION>/
 ```
 
-其中 `TYPED_FITHRF_GLMDENOISE_RR.npy` 的 `betasmd` 形状通常为
+Type-D 存在时，`TYPED_FITHRF_GLMDENOISE_RR.npy` 的 `betasmd` 形状通常为
 `(10242, 1, 1, N_trials)`。例如 `(10242, 1, 1, 420)` 中：
 
 | 维度 | 含义 |
@@ -344,7 +435,8 @@ fmri-agent run \
   --config <SESSION_WORKDIR>/pipeline.yaml \
   --from-stage validate_design \
   --stage mask_betas \
-  --auto-runs
+  --auto-runs \
+  --run-id <PIPELINE_RUN_ID>
 ```
 
 实际阶段链为：
@@ -354,12 +446,14 @@ validate_design
 -> project_func_surface
 -> glmsingle                 # LH 和 RH 分别拟合
 -> volume_to_surface         # surface-first 下负责导出 beta 和 4 mm 平滑
--> mask_betas                # LH 后 RH、trial 删除、nsdgeneral mask
+-> mask_betas                # LH 后 RH、可选 trial 过滤、nsdgeneral mask
 ```
 
 `volume_to_surface` 名称为兼容既有 CLI 保留；在默认 surface-first 模式下，它不会再把
 体积 beta 投射到表面。它优先使用两侧 Type-D；只要任一侧 Type-D 缺失，就与历史
-`smooth_fs.py` 一样让两侧共同回退到 Type-B。输出文件名也保持历史下划线形式：
+`smooth_fs.py` 一样让两侧共同回退到 Type-B。所用模型会记录在
+`qc/glm_execution.json` 和各半球报告的 `model_source` 中；Type-B fallback 是明确的模型
+选择，不应当作 Type-D 的字节或数值等价物。输出文件名保持历史下划线形式：
 
 ```text
 <SURFACE_DIR>/full/<SUBJECT>/lh.betas_sessionXX.fs5.nii.gz
@@ -396,13 +490,39 @@ fmri-agent plan \
   --workdir <SESSION_WORKDIR> \
   --subject sub-05 \
   --session ses-01 \
+  --design <SESSION_DESIGN.npy> \
   --runs 01 02 03 04 \
   --freesurfer-subject sub05 \
   --slice-timing-file /cy/data/bids/tcustom_epi.txt
 ```
 
-`--design` 可省略，之后再挂载设计。单独处理 `ses-02` 及以后 session 时，必须让
-配置指向已经由 `ses-01/run-01` 建立的共享 `preproc/<subject>/reg_output`。
+单 session 最好在 `plan` 时通过 `--design` 提供设计矩阵；`attach-design` 当前只面向
+batch。若规划时省略设计，必须在运行 `validate_design` 前补齐 `glm.design`、
+`glm.drop_last_trs`、`beta_extraction` 和相应 review 状态，并再次执行
+`fmri-agent validate`。
+
+单独处理 `ses-02` 及以后 session 时，还必须把 `anatomical.t1_selector` 配置为
+`shared_session_preprocessed`，并指向 `ses-01` 的 T1、解剖衍生产物和 subject 级
+`preproc/<subject>/reg_output`。后续 session 仍会独立处理自己的场图和功能数据。
+
+## 输出与 QC
+
+每个 session 的 `pipeline.yaml`、`state.sqlite`、`logs/` 和 `qc/` 构成最小审计单元。
+常用报告如下：
+
+| 阶段 | 主要报告或产物 |
+|---|---|
+| BIDS | `bids_validation.json`、`dicom_bids_audit.json` |
+| 功能预处理 | `preprocess_func_execution.json`、各 run 的 `f_downsampled.nii.gz` |
+| 设计矩阵 | `design_validation.json`、BIDS `events.tsv` |
+| surface BOLD | `functional_surface_projection.json`、`*.func.fs5.nii.gz` |
+| GLMsingle | `glm_input_validation.json`、`glm_execution*.json`、Type-B/Type-D `.npy` |
+| beta surface | `surface_validation.json`、左右半脑原始与 4 mm 平滑 beta |
+| masked beta | `sessionXX_betas.npy`、`sessionXX_metadata.npy` |
+
+`state.sqlite` 记录 stage 状态和输入/输出指纹；JSONL 日志记录外部命令、退出码、耗时、
+stdout 与 stderr。由于命令使用捕获输出，终端可能在长步骤期间保持安静，应使用
+`fmri-agent status`、结构化日志和实际进程共同判断进度。
 
 ## 校验参考结果
 
@@ -422,6 +542,32 @@ fmri-agent verify-reference \
 
 验证失败会返回非零退出码，并将详细 SHA-256 结果写入 QC JSON。
 
+## 长任务运行与故障恢复
+
+GLMsingle、`applywarp` 等任务可能运行数小时。交互式服务器上建议使用调度器或
+`tmux`，不要假设 notebook、IDE 或自动化代理中的 `nohup` 子进程一定能在会话结束后
+存活：
+
+```bash
+tmux new-session -s fmri-subject
+# 在 tmux 内执行 fmri-agent run/resume 命令
+# Ctrl-b d 分离；稍后重新连接：
+tmux attach-session -t fmri-subject
+```
+
+查看 stage 状态：
+
+```bash
+fmri-agent status \
+  --config <SESSION_WORKDIR>/pipeline.yaml \
+  --run-id <PIPELINE_RUN_ID>
+```
+
+若 SQLite 显示 `running`，但对应主进程和子进程都不存在，说明任务曾被异常终止；
+先检查最后一条 JSONL 日志和部分产物。零字节或不完整的 stage 输出不能复用，可从该
+stage 重启并显式使用 `--force <STAGE>`。不要为普通预处理续跑随意添加
+`--force preprocess_func`，否则已完成 run 也会重新计算。
+
 ## 运行约束
 
 - 严格复现原脚本时使用固定 `--slice-timing-file`；默认 BIDS timing 模式属于另一种科学参数选择。
@@ -430,15 +576,22 @@ fmri-agent verify-reference \
 - 不建议使用 `--stage all`；应按 QC 门逐段执行。
 - 单 run 建议预留 64 GB RAM 和至少 20 GB 磁盘；batch 默认按 session 串行。
 
-## 文档与开发
+## 开发与贡献
 
 - [标准处理协议](STANDARD_PROCESSING_PROTOCOL.md)
 - 查看全部参数：`fmri-agent <COMMAND> --help`
 
 ```bash
+python -m pip install -e '.[glm,dev]'
 python -m pytest
 ruff check fmri_pipeline tests
 black --check fmri_pipeline tests
 ```
 
-MIT License
+提交变更前应运行与修改范围对应的测试，并在 PR 中说明科学参数、输出路径或兼容性是否
+发生变化。报告问题时请附上去标识化后的 `pipeline.yaml`、工具版本、run-id、相关 QC
+JSON 和最后一条命令日志；不要上传含受试者身份信息的 DICOM 或未审查日志。
+
+## 许可证
+
+本项目采用 [MIT License](LICENSE)。
