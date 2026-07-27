@@ -31,6 +31,7 @@ from .orchestrator import (
     runtime_environment,
     tool_environment,
 )
+from .qc import write_preprocessing_qc_report
 from .reference_validation import validate_preprocessing_reference
 from .stages import StageContext, preprocess_func, validate_design
 from .state import StateStore
@@ -420,6 +421,37 @@ def _status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _qc_report(args: argparse.Namespace) -> int:
+    config = PipelineConfig.from_file(args.config)
+    state = StateStore(config.state_db)
+    try:
+        run_id = args.run_id or state.latest_run_id() or "standalone-qc"
+        tasks = state.status(run_id)
+    finally:
+        state.close()
+    outputs = write_preprocessing_qc_report(
+        config,
+        run_id=run_id,
+        tasks=tasks,
+        runs=args.runs,
+    )
+    qc_dir = Path(config.data["outputs"]["qc_dir"])
+    print(
+        json.dumps(
+            {
+                "run_id": run_id,
+                "runs": args.runs or config.data["selection"]["runs"],
+                "qc_summary": str(qc_dir / "qc_summary.json"),
+                "html_report": str(qc_dir / "qc_report.html"),
+                "outputs": [str(path) for path in outputs],
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
 def _verify_reference(args: argparse.Namespace) -> int:
     config = PipelineConfig.from_file(args.config)
     report = validate_preprocessing_reference(
@@ -610,6 +642,19 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--config", required=True)
     status.add_argument("--run-id")
     status.set_defaults(handler=_status)
+
+    qc = subparsers.add_parser(
+        "build-qc-report",
+        help="build or rebuild visual preprocessing QC from existing outputs",
+    )
+    qc.add_argument("--config", required=True)
+    qc.add_argument("--run-id")
+    qc.add_argument(
+        "--runs",
+        nargs="+",
+        help="configured run labels to include, for example 01 02",
+    )
+    qc.set_defaults(handler=_qc_report)
 
     verify_reference = subparsers.add_parser(
         "verify-reference",

@@ -453,7 +453,9 @@ def build_sample_plan(
         },
         "beta_extraction": {
             "stimuli_per_run": inferred_stimuli_per_run or 105,
-            "remove_every_n": 21,
+            # Keeping every trial is the safe default. Historical paradigms that
+            # include a periodic button-press trial must opt in explicitly.
+            "remove_every_n": None,
             "start_stim_idx": 0,
         },
         "execution": {

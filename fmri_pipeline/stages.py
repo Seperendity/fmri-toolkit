@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import html
 import json
 import pickle
 import shutil
@@ -31,6 +30,7 @@ from .protocol import (
     PROTOCOL_REGISTRATION_RUN,
     PROTOCOL_REGISTRATION_SESSION,
 )
+from .qc import write_preprocessing_qc_report
 from .state import StateStore
 
 
@@ -1986,42 +1986,12 @@ def mask_betas(ctx: StageContext) -> List[Path]:
 
 
 def qc_report(ctx: StageContext) -> List[Path]:
-    qc_dir = Path(ctx.outputs["qc_dir"])
-    reports = {}
-    for path in sorted(qc_dir.glob("*.json")):
-        if path.name == "qc_summary.json":
-            continue
-        try:
-            reports[path.stem] = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            reports[path.stem] = {"error": "invalid JSON"}
     tasks = ctx.state.status(ctx.run_id)
-    summary = {
-        "run_id": ctx.run_id,
-        "subject": ctx.subject,
-        "session": ctx.session,
-        "tasks": tasks,
-        "reports": reports,
-        "valid": all(
-            task["status"] == "completed"
-            for task in tasks
-            if task["stage"] != "qc_report"
-        ),
-    }
-    json_path = _write_json(qc_dir / "qc_summary.json", summary)
-    rows = "".join(
-        f"<tr><td>{html.escape(task['stage'])}</td><td>{html.escape(task['status'])}</td><td>{html.escape(task.get('error') or '')}</td></tr>"
-        for task in tasks
+    return write_preprocessing_qc_report(
+        ctx.config,
+        run_id=ctx.run_id,
+        tasks=tasks,
     )
-    html_path = qc_dir / "qc_report.html"
-    html_path.write_text(
-        "<!doctype html><html><head><meta charset='utf-8'><title>fMRI pipeline QC</title>"
-        "<style>body{font-family:sans-serif;max-width:1100px;margin:2rem auto}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:.5rem}</style>"
-        f"</head><body><h1>fMRI pipeline QC</h1><p>Run {html.escape(ctx.run_id)} — {html.escape(ctx.subject)} / {html.escape(ctx.session)}</p>"
-        f"<table><thead><tr><th>Stage</th><th>Status</th><th>Error</th></tr></thead><tbody>{rows}</tbody></table></body></html>",
-        encoding="utf-8",
-    )
-    return [json_path, html_path]
 
 
 STAGE_FUNCTIONS: Dict[str, Callable[[StageContext], List[Path]]] = {

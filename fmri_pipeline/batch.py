@@ -166,10 +166,15 @@ def resolve_design_path(
     index = int(session.removeprefix("ses-"))
     names = {
         f"{subject}_{session}.npy",
+        f"{subject}_{session}_design.npy",
         f"{session}.npy",
+        f"{session}_design.npy",
         f"session_{index:02d}.npy",
+        f"session_{index:02d}_design.npy",
         f"session-{index:02d}.npy",
+        f"session-{index:02d}_design.npy",
         f"{index:02d}.npy",
+        f"{index:02d}_design.npy",
     }
     matches = sorted({path.resolve() for name in names for path in root.rglob(name)})
     if len(matches) > 1:

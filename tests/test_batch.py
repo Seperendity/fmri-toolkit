@@ -119,6 +119,8 @@ def test_batch_plan_orders_sessions_reuses_t1_and_allows_pending_design(tmp_path
     assert second.data["outputs"]["workdir"] == shared_workdir
     assert first.data["outputs"]["preproc_dir"] == shared_preproc
     assert second.data["outputs"]["preproc_dir"] == shared_preproc
+    assert first.data["beta_extraction"]["remove_every_n"] is None
+    assert second.data["beta_extraction"]["remove_every_n"] is None
     assert first.design_pending and second.design_pending
     assert first.data["anatomical"]["t1_selector"] == {
         "strategy": "same_session_first_valid"
@@ -297,7 +299,7 @@ def test_attach_designs_updates_pending_batch_configs(tmp_path):
     design = np.zeros((1, 1, 332, 63), dtype=np.float32)
     for index in range(63):
         design[0, 0, index, index] = 1
-    np.save(design_root / "ses-01.npy", design)
+    np.save(design_root / "session-01_design.npy", design)
     batch = yaml.safe_load(batch_path.read_text())
     config = PipelineConfig.from_file(batch["sessions"][0]["config"])
     func = Path(config.data["outputs"]["bids_dir"]) / "sub-05" / "ses-01" / "func"
@@ -318,7 +320,10 @@ def test_attach_designs_updates_pending_batch_configs(tmp_path):
     assert not config.design_pending
     assert config.data["glm"]["drop_last_trs"] == 2
     assert config.data["beta_extraction"]["stimuli_per_run"] == 63
-    assert config.data["glm"]["design"]["path"].endswith("ses-01.npy")
+    assert config.data["beta_extraction"]["remove_every_n"] is None
+    assert config.data["glm"]["design"]["path"].endswith(
+        "session-01_design.npy"
+    )
 
 
 def test_attach_design_accepts_dynamic_nonnegative_drop_and_rejects_conflict(tmp_path):
