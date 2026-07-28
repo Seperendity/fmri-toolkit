@@ -146,7 +146,10 @@ def test_visual_qc_report_is_self_contained_and_covers_preprocessing_stages(
     outputs_written = write_preprocessing_qc_report(
         config,
         run_id="synthetic-qc",
-        tasks=[{"stage": "preprocess_func", "status": "completed", "error": None}],
+        tasks=[
+            {"stage": "preprocess_func", "status": "completed", "error": None},
+            {"stage": "qc_report", "status": "running", "error": None},
+        ],
         runs=["01"],
     )
 
@@ -155,7 +158,12 @@ def test_visual_qc_report_is_self_contained_and_covers_preprocessing_stages(
     metrics = json.loads(
         (qc_dir / "preprocessing_visual_qc.json").read_text(encoding="utf-8")
     )
+    summary = json.loads(
+        (qc_dir / "qc_summary.json").read_text(encoding="utf-8")
+    )
     assert qc_dir / "qc_report.html" in outputs_written
+    assert [task["stage"] for task in summary["tasks"]] == ["preprocess_func"]
+    assert "<td>qc_report</td>" not in html_report
     assert metrics["visual_review_required"] is True
     assert metrics["automatic_scientific_pass"] is None
     assert metrics["runs"]["01"]["motion"]["mean_fd_mm"] > 0

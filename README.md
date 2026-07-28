@@ -18,6 +18,7 @@ BIDS 转换与审计、功能预处理、surface 投影、左右半球 GLMsingle
 - [工作流概览](#工作流概览)
 - [核心优势](#核心优势)
 - [适用范围与协议约束](#适用范围与协议约束)
+- [标准处理协议](STANDARD_PROCESSING_PROTOCOL.md)
 - [安装](#安装)
 - [运行前准备](#运行前准备)
 - [快速开始](#快速开始)
@@ -33,12 +34,18 @@ BIDS 转换与审计、功能预处理、surface 投影、左右半球 GLMsingle
 
 默认工作流使用 `glm.mode: surface_first`：
 
-![fMRI Toolkit surface-first 处理流程](docs/images/fmri-pipeline.svg)
+```text
+DICOM → 数据发现与配置 → BIDS 转换、验证与审计 → T1 与场图预处理 → FreeSurfer
+      → 功能预处理 → 设计矩阵、run 与 TR 校验 → BOLD 投影至 LH/RH native surface
+      → 转换至未平滑 fsaverage5 → LH/RH GLMsingle → single-trial beta 4 mm 平滑
+      → LH/RH 拼接 → nsdgeneral mask → masked beta、metadata 与 QC 汇总
+```
 
 同一被试的 session 按采集时间排序并依次运行。每个 session 使用独立配置、状态库、
 日志和 QC；`ses-01` 提供共享 T1、FreeSurfer anatomy 和 bbregister 结果。
 `qc_report` 是 `mask_betas` 之后的最后一个 stage；只有执行该 stage 才会生成汇总
-JSON 和 HTML。
+JSON 和 HTML。`run-glm-sessions` 默认直接运行到该 stage，不需要再为每个 session
+手工执行一次 `resume`。
 
 ## 核心优势
 
@@ -80,6 +87,9 @@ JSON 和 HTML。
 如果扫描协议、TR、刺激时长、surface 空间或场图类型不同，不应直接套用当前配置。
 应先扩展实现和验证规则，再对新协议进行独立验收。
 
+规划、审核和预处理的完整实施要求见
+[fMRI 标准处理协议](STANDARD_PROCESSING_PROTOCOL.md)。
+
 当前 `plan-batch --design-root` 和 `attach-design` 要求设计矩阵的 run 轴覆盖该 session
 中发现的全部 BOLD series，即使后续 GLM 只选择其中一部分。配置中的
 `glm.design.selected_run_indices` 决定实际进入 GLM 的 runs。
@@ -117,8 +127,13 @@ python -m pip install -e '.[glm,dev]'
 | FreeSurfer | 已验证 `6.0.0` | recon-all、bbregister、surface 投影与平滑 |
 | GLMsingle | 由 `glm` extra 安装 | single-trial beta 估计 |
 
-默认环境使用 `/usr/local/fsl` 和 `/usr/local/freesurfer`。如果安装位置不同，应在运行
-前正确设置 FSL、FreeSurfer 和 `SUBJECTS_DIR` 环境，并确认所需命令可以执行。
+`plan` 和 `plan-batch` 在规划时读取 `FSLDIR`、`FREESURFER_HOME` 和
+`SUBJECTS_DIR`；未设置时分别使用 `/usr/local/fsl`、`/usr/local/freesurfer` 和
+`/usr/local/freesurfer/subjects`。这些值会写入 session 配置，后续运行从 resolved
+config 重建工具环境和 PATH 前缀，不会被 shell 中后来修改的同名变量覆盖。
+`conversion.command` 默认是可由 PATH 解析的 `dcm2bids`。自定义安装应在规划前设置
+上述环境变量，或在确认 batch 前审核并修改 `execution.fsl_dir`、
+`execution.freesurfer_home` 和 `freesurfer.subjects_dir`。
 
 ## 运行前准备
 
@@ -259,13 +274,16 @@ fmri-agent build-qc-report \
 ```
 
 使用 `--runs 01 02` 可以只重建配置中指定 run 的报告。
+`build-qc-report` 会从现有产物重建同一组 canonical QC 文件并覆盖旧报告，
+但不会执行 pipeline stage，也不会修改 `state.sqlite` 中的任务状态。
 
 生成后检查 `preprocessing_visual_qc.json`，并在 `qc_report.html` 中逐项查看各 run
 的运动、时序、畸变校正和配准结果。
 
-### 4. 执行到 masked beta
+### 4. 执行到 masked beta 和最终 QC
 
-预处理 QC 通过且目标 session 已关联有效设计矩阵后，运行 surface GLM 和 beta 导出：
+预处理 QC 通过且目标 session 已关联有效设计矩阵后，运行 surface GLM、beta 导出和
+最终 QC：
 
 ```bash
 fmri-agent run-glm-sessions \
@@ -274,10 +292,20 @@ fmri-agent run-glm-sessions \
   --sessions 01,02,03
 ```
 
-该命令会对 `--sessions` 中的值去重，再按 session 编号升序执行；输入文本顺序不会
-改变执行顺序。它验证设计矩阵，将每个 run 投影到 surface，对 LH 和 RH 分别执行
-GLMsingle，平滑并拼接 beta，最后应用 `nsdgeneral` mask。升序 session 顺序同时用于
-连续计算 metadata 中的 stimulus index。
+该命令会对 `--sessions` 中的值去重，再按 `batch.yaml` 的完整 session 顺序执行；
+输入文本顺序不会改变执行顺序。执行前，它先预检从 `ses-01` 到最大 requested
+session 的 batch 前缀，读取各 session 的实际预处理 runs、设计与 NIfTI 对齐结果以及
+trial 过滤规则，再一次性固定所有 stimulus offsets。未被请求的前缀 session 只贡献
+保留 trial 数，不会执行其 GLM。
+
+例如只请求 `ses-03`，仍会把 `ses-01` 和 `ses-02` 的保留 trial 数计入前缀；因此
+一次运行 `01,02,03` 与分三次运行得到相同的 `ses-03` metadata 索引。缺少任一前缀
+session 的设计或预处理结果会在执行前明确失败，但不要求最大 requested session 之后的
+session 已就绪。offset plan 在执行前即固定；使用 `--continue-on-error` 时，前面某个
+requested session 失败也不会移动后续 session 的预定 offset。
+
+预检通过后，命令依次完成设计验证、surface 投影、双侧 GLMsingle、beta 平滑与拼接、
+`nsdgeneral` masking，并直接执行最终 `qc_report` stage。
 
 最终文件位于每个 session 配置的 `outputs.masked_beta_dir`：
 
@@ -285,24 +313,6 @@ GLMsingle，平滑并拼接 beta，最后应用 `nsdgeneral` mask。升序 sessi
 <MASKED_BETA_DIR>/full/<SUBJECT>/fsaverage5/sessionXX_betas.npy
 <MASKED_BETA_DIR>/full/<SUBJECT>/fsaverage5/sessionXX_metadata.npy
 ```
-
-### 5. 生成汇总 QC
-
-`run-glm-sessions` 当前终止于 `mask_betas`。要将预处理视觉 QC、自动指标和完整
-stage 状态汇总到最终报告，需要对每个已完成的 GLM run-id 执行最后的
-`qc_report` stage：
-
-```bash
-fmri-agent resume \
-  --config <SUBJECT_WORKDIR>/ses-03/pipeline.yaml \
-  --from-stage qc_report \
-  --stage qc_report \
-  --run-id sub-05-ses-03-glm
-```
-
-该命令只执行 `qc_report`，不会重新运行 GLMsingle 或 beta 导出。对
-`run-glm-sessions` 处理过的每个 session 分别执行一次，并使用对应的
-`sub-05-ses-XX-glm` run-id。
 
 报告输出包括：
 
@@ -363,15 +373,24 @@ preprocessing:
   max_parallel_runs: 6
 
 execution:
+  runner: local
+  fsl_dir: /usr/local/fsl
+  freesurfer_home: /usr/local/freesurfer
   max_cpus: 6
   max_memory_gb: 64
   overwrite: false
+
+freesurfer:
+  subjects_dir: /usr/local/freesurfer/subjects
 ```
 
 `max_parallel_runs` 必须是正整数，且不能超过 `execution.max_cpus`。各 worker 只写自己
 的 `run-XX` 目录和命令日志，所有 selected runs 完成并通过产物校验后，主进程才会
 更新阶段状态。`max_memory_gb` 会被验证为正数并记录在 GLM 输入报告中，但当前不会
 阻止进程超过该值；应使用作业调度器或容器限制实施硬内存上限。
+
+工具路径来自 resolved config。旧配置省略两个 `execution` 路径字段时仍采用上述历史
+默认值；新规划会把规划时的环境值显式写入配置。
 
 ### Slice timing
 
@@ -446,6 +465,13 @@ beta_extraction:
 GLM 输入始终是未平滑 BOLD，`surface.smoothing_fwhm` 只作用于拟合后的 beta。
 实际模型来源记录在 `qc/glm_execution.json` 和半球级 GLM 报告中。
 
+### `volume_first` 兼容模式
+
+`glm.mode: volume_first` 仍用于兼容已有配置：它先在预处理 volume 上运行一次
+GLMsingle，再把 single-trial beta 投影并平滑到 surface。新规划默认使用
+`surface_first`，即先投影 BOLD、再按半球拟合；除非已经独立验证结果契约，不应在同一
+研究批次中混用两种模式。
+
 ## 输出与 QC
 
 ### 默认目录
@@ -458,9 +484,9 @@ GLM 输入始终是未平滑 BOLD，`surface.smoothing_fwhm` 只作用于拟合�
 ├── batch.yaml
 ├── batch_manifest.tsv
 ├── batch_run_<stage>.json
+├── batch_glm_sessions.json
 ├── preproc/<SUBJECT>/
 │   ├── reg_output/
-│   ├── ROIs/
 │   └── ses-XX/run-XX/
 └── ses-XX/
     ├── pipeline.yaml
@@ -473,13 +499,15 @@ GLM 输入始终是未平滑 BOLD，`surface.smoothing_fwhm` 只作用于拟合�
     └── qc/
 ```
 
-所有路径都以对应 `pipeline.yaml` 的 `outputs` 配置为准。
+`batch_glm_sessions.json` 固定写在 `batch.yaml` 同级目录；其余 session 产物路径以
+对应 `pipeline.yaml` 的 `outputs` 配置为准。
 
 ### 主要 QC 与产物
 
 | 阶段 | 报告或产物 |
 |---|---|
 | 配置 | `resolved_pipeline.<run-id>.yaml`、`config_validation.json` |
+| Batch GLM | `batch_glm_sessions.json` 中的固定 `offset_plan` 与逐 session 结果 |
 | BIDS | `bids_validation.json`、`dicom_bids_audit.json` |
 | 功能预处理 | `preprocess_func_execution.json`、逐 run 命令日志与预处理 NIfTI |
 | 设计矩阵 | `design_validation.json`、BIDS `events.tsv` |
@@ -516,8 +544,10 @@ Power FD 使用 MCFLIRT 的前三列旋转参数、后三列平移参数和 50 m
 ```
 
 第一维是按 LH 后 RH 拼接后保留的 mask vertices，第二维是按 run 和 trial 顺序排列的
-single-trial beta。metadata 记录配置中的刺激起止索引；`run-glm-sessions` 会按
-session 编号升序连续计算这些索引。
+single-trial beta。metadata 记录 resolved config 中的 batch 全局刺激索引。
+`run-glm-sessions` 按完整 batch 前缀累计每个 session 过滤后的 trial 数，因此同一
+session 无论与前序 sessions 一起运行还是单独运行都会得到相同索引。预定范围记录在
+`batch_glm_sessions.json` 的 `offset_plan` 中。
 
 `state.sqlite` 保存 stage 状态和输入输出指纹。`logs/commands.jsonl` 以及
 `logs/preprocess_func/.../run-XX.commands.jsonl` 保存外部命令、退出码、耗时和输出。
@@ -540,15 +570,18 @@ fmri-agent status \
 
 ### 断点恢复
 
-单个 session 可以从指定阶段恢复：
+普通中断恢复应保持原目标，让状态和签名自动复用已经完成的 stages：
 
 ```bash
 fmri-agent resume \
   --config <SUBJECT_WORKDIR>/ses-03/pipeline.yaml \
-  --from-stage preprocess_func \
-  --stage mask_betas \
+  --stage preprocess_func \
   --run-id sub-05-ses-03
 ```
+
+普通续跑不要添加 `--from-stage`。如果 `run-glm-sessions` 中断，应重新运行同一条
+`run-glm-sessions` 命令；它会重建相同的 batch 全局 offset plan，并通过状态和签名
+复用已经完成的工作。
 
 保持以下配置可让完整产物被复用：
 
@@ -556,6 +589,25 @@ fmri-agent resume \
 execution:
   overwrite: false
 ```
+
+对于不属于 multi-session batch 的 standalone session，预处理已完成后可以显式从设计
+验证进入 GLM：
+
+```bash
+fmri-agent resume \
+  --config <SESSION_WORKDIR>/pipeline.yaml \
+  --from-stage validate_design \
+  --stage qc_report \
+  --auto-runs \
+  --run-id sub-05-ses-01
+```
+
+multi-session batch 不使用这条直接命令，应使用 `run-glm-sessions` 计算 batch 全局
+offset。
+
+`--from-stage validate_design` 表示显式设置依赖链边界，并且执行链包含
+`validate_design`；它不表示“从该 stage 之后继续”。相同边界和签名的结果仍可复用；
+需要重建某个 stage 时再使用 `--force <STAGE>`。
 
 `--force <STAGE>` 会明确使对应阶段重新执行。普通续跑不应随意使用 `--force`，否则
 可能重复计算已经完成的 run。
@@ -633,8 +685,10 @@ fmri-agent run-glm-sessions \
   --sessions 03,04,05
 ```
 
-该命令将 session 去重并按编号升序完成设计验证、surface 投影、GLMsingle、beta
-平滑和 masking，并按相同顺序连续更新 metadata 的 stimulus index。
+该命令先预检到最大 requested session 为止的完整 batch 前缀并固定全局 offsets，
+随后只对 requested sessions 完成设计验证、surface 投影、GLMsingle、beta 平滑、
+masking 和最终 QC。未请求的前序 sessions 不执行 GLM，但其保留 trial 数仍计入
+metadata 前缀。
 
 ### 单 session 规划
 
@@ -660,17 +714,19 @@ batch。
 ```bash
 fmri-agent validate \
   --config <SESSION_WORKDIR>/pipeline.yaml \
-  --stage mask_betas
+  --stage qc_report
 
 fmri-agent run \
   --config <SESSION_WORKDIR>/pipeline.yaml \
-  --stage mask_betas \
+  --stage qc_report \
   --run-id sub-05-ses-01
 ```
 
 单独处理 `ses-02` 及以后 session 时，配置必须使用
 `anatomical.t1_selector.strategy: shared_session_preprocessed`，并指向 `ses-01` 的
 T1、解剖衍生产物和 subject 级 `reg_output`。
+需要跨多个 sessions 保持 batch 全局 stimulus index 时，应改用 batch 规划和
+`run-glm-sessions`，不要分别运行多份 standalone 配置。
 
 ### 可信基准结果验证
 

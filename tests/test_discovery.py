@@ -131,7 +131,11 @@ def test_design_inspection_validates_study_contract(tmp_path: Path):
 
 def test_sample_plan_uses_explicit_dataset_identity_and_freesurfer_mapping(
     tmp_path: Path,
+    monkeypatch,
 ):
+    monkeypatch.setenv("FSLDIR", str(tmp_path / "tools" / "fsl"))
+    monkeypatch.setenv("FREESURFER_HOME", str(tmp_path / "tools" / "freesurfer"))
+    monkeypatch.setenv("SUBJECTS_DIR", str(tmp_path / "subjects"))
     bold = DicomSeries(
         series_number=6,
         description="TASK1_bold_AP",
@@ -166,6 +170,20 @@ def test_sample_plan_uses_explicit_dataset_identity_and_freesurfer_mapping(
     assert config.data["selection"]["sessions"] == ["ses-01"]
     assert config.data["selection"]["runs"] == ["01"]
     assert config.data["freesurfer"]["subject_mapping"] == {"sub-04": "sub04_recon"}
+    assert config.data["conversion"]["command"] == "dcm2bids"
+    assert config.data["execution"]["fsl_dir"] == str(tmp_path / "tools" / "fsl")
+    assert config.data["execution"]["freesurfer_home"] == str(
+        tmp_path / "tools" / "freesurfer"
+    )
+    assert config.data["freesurfer"]["subjects_dir"] == str(tmp_path / "subjects")
+    expected_mask = (
+        tmp_path
+        / "subjects"
+        / "fsaverage5"
+        / "label"
+        / "{hemi}.nsdgeneral.mgz"
+    )
+    assert config.data["surface"]["mask"] == str(expected_mask)
     assert config.data["preprocessing"]["slice_timing"] == {
         "mode": "fixed_file",
         "path": str((tmp_path / "tcustom_epi.txt").resolve()),

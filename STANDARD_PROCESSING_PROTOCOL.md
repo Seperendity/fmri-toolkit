@@ -86,13 +86,25 @@ DATA_ROOT/
 - FreeSurfer 6.0.0
 - BIDS Validator 1.15.0
 
-运行时 PATH 优先包含：
+规划器在生成 session 配置时读取 `FSLDIR`、`FREESURFER_HOME` 和
+`SUBJECTS_DIR`；未设置时使用历史默认路径。`conversion.command` 默认由 PATH 解析的
+`dcm2bids`，工具根目录则固化在配置中：
 
-```text
-/usr/local/fsl/fslpython/envs/fslpython/bin
-/usr/local/fsl/bin
-/usr/local/freesurfer/bin
+```yaml
+conversion:
+  command: dcm2bids
+
+execution:
+  fsl_dir: /usr/local/fsl
+  freesurfer_home: /usr/local/freesurfer
+
+freesurfer:
+  subjects_dir: /usr/local/freesurfer/subjects
 ```
+
+每次执行都从 resolved config 构造 `FSLDIR`、`FREESURFER_HOME`、`SUBJECTS_DIR` 和
+对应 PATH 前缀。规划完成后再修改 shell 中的同名环境变量，不会静默改变该 batch 的
+工具根目录；需要迁移环境时应先修改并重新审核配置。
 
 单 run 建议 64 GB RAM 和至少 20 GB 可用磁盘。`max_memory_gb` 是资源声明，
 不替代调度器或容器限制。功能预处理通过 `preprocessing.max_parallel_runs` 启用有界

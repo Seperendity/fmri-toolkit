@@ -94,6 +94,25 @@ def minimal_config(tmp_path: Path):
     }
 
 
+def test_execution_tool_paths_default_for_legacy_configs_and_allow_overrides(tmp_path):
+    data = minimal_config(tmp_path)
+    config = PipelineConfig.from_dict(data)
+    assert config.data["execution"]["fsl_dir"] == "/usr/local/fsl"
+    assert config.data["execution"]["freesurfer_home"] == "/usr/local/freesurfer"
+
+    data = minimal_config(tmp_path)
+    data["execution"]["fsl_dir"] = "/opt/fsl"
+    data["execution"]["freesurfer_home"] = "/opt/freesurfer"
+    config = PipelineConfig.from_dict(data)
+    assert config.data["execution"]["fsl_dir"] == "/opt/fsl"
+    assert config.data["execution"]["freesurfer_home"] == "/opt/freesurfer"
+
+    data = minimal_config(tmp_path)
+    data["execution"]["fsl_dir"] = ""
+    with pytest.raises(ConfigError, match="execution.fsl_dir"):
+        PipelineConfig.from_dict(data)
+
+
 @pytest.mark.parametrize(
     ("mutate", "message"),
     [

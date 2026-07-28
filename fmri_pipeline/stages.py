@@ -2040,7 +2040,7 @@ STAGE_CONFIG_SECTIONS: Dict[str, Sequence[str]] = {
         "freesurfer",
         "surface",
     ),
-    "glmsingle": ("outputs", "selection", "glm", "surface"),
+    "glmsingle": ("outputs", "selection", "glm", "surface", "execution"),
     "volume_to_surface": ("outputs", "selection", "glm", "freesurfer", "surface"),
     "mask_betas": ("outputs", "selection", "glm", "surface", "beta_extraction"),
     "qc_report": ("outputs", "selection"),

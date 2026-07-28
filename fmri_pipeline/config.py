@@ -28,6 +28,11 @@ class ConfigError(ValueError):
     """Raised when a pipeline configuration is invalid or ambiguous."""
 
 
+DEFAULT_FSL_DIR = "/usr/local/fsl"
+DEFAULT_FREESURFER_HOME = "/usr/local/freesurfer"
+DEFAULT_SUBJECTS_DIR = "/usr/local/freesurfer/subjects"
+
+
 REQUIRED_SECTIONS = {
     "dataset",
     "outputs",
@@ -91,7 +96,14 @@ REQUIRED_SECTION_FIELDS = {
         "filename_style",
     },
     "beta_extraction": {"stimuli_per_run", "remove_every_n"},
-    "execution": {"runner", "max_cpus", "max_memory_gb", "overwrite"},
+    "execution": {
+        "runner",
+        "max_cpus",
+        "max_memory_gb",
+        "overwrite",
+        "fsl_dir",
+        "freesurfer_home",
+    },
     "review": {"parameters", "notes", "candidates"},
 }
 
@@ -143,7 +155,14 @@ SECTION_FIELDS = {
         "filename_style",
     },
     "beta_extraction": {"stimuli_per_run", "remove_every_n", "start_stim_idx"},
-    "execution": {"runner", "max_cpus", "max_memory_gb", "overwrite"},
+    "execution": {
+        "runner",
+        "max_cpus",
+        "max_memory_gb",
+        "overwrite",
+        "fsl_dir",
+        "freesurfer_home",
+    },
     "review": {"parameters", "notes", "candidates"},
 }
 
@@ -177,6 +196,10 @@ def _with_processing_defaults(data: Mapping[str, Any]) -> Dict[str, Any]:
     preprocessing = normalized.get("preprocessing")
     if isinstance(preprocessing, dict):
         preprocessing.setdefault("max_parallel_runs", 1)
+    execution = normalized.get("execution")
+    if isinstance(execution, dict):
+        execution.setdefault("fsl_dir", DEFAULT_FSL_DIR)
+        execution.setdefault("freesurfer_home", DEFAULT_FREESURFER_HOME)
     glm = normalized.get("glm")
     if isinstance(glm, dict):
         glm.setdefault("mode", "surface_first")
@@ -553,6 +576,11 @@ class PipelineConfig:
         mapping = self.data["freesurfer"]["subject_mapping"]
         if not isinstance(mapping, dict):
             raise ConfigError("freesurfer.subject_mapping must be a mapping")
+        subjects_dir = self.data["freesurfer"]["subjects_dir"]
+        if not isinstance(subjects_dir, str) or not subjects_dir.strip():
+            raise ConfigError(
+                "freesurfer.subjects_dir must be a non-empty path string"
+            )
         freesurfer_mode = self.data["freesurfer"]["mode"]
         if freesurfer_mode not in {"existing", "recon_all", "disabled"}:
             raise ConfigError(f"unsupported freesurfer.mode: {freesurfer_mode!r}")
@@ -592,6 +620,12 @@ class PipelineConfig:
                 "preprocessing.max_parallel_runs must be a positive integer"
             )
         execution = self.data["execution"]
+        for name in ("fsl_dir", "freesurfer_home"):
+            value = execution[name]
+            if not isinstance(value, str) or not value.strip():
+                raise ConfigError(
+                    f"execution.{name} must be a non-empty path string"
+                )
         if (
             not isinstance(execution["max_cpus"], int)
             or isinstance(execution["max_cpus"], bool)

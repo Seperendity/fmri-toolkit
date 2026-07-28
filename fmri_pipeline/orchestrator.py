@@ -10,7 +10,12 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from .commands import CommandRunner
-from .config import PipelineConfig
+from .config import (
+    DEFAULT_FREESURFER_HOME,
+    DEFAULT_FSL_DIR,
+    DEFAULT_SUBJECTS_DIR,
+    PipelineConfig,
+)
 from .stages import STAGE_CONFIG_SECTIONS, STAGE_FUNCTIONS, StageContext
 from .state import StateStore
 
@@ -299,12 +304,6 @@ def selected_stages(
     return STAGES[start_index : target_index + 1]
 
 
-TOOL_PATH_PREFIX = (
-    "/usr/local/fsl/fslpython/envs/fslpython/bin",
-    "/usr/local/fsl/bin",
-    "/usr/local/freesurfer/bin",
-)
-
 STAGE_TOOL_COMMANDS = {
     "convert_bids": ("dcm2niix",),
     "bids_validate": ("bids-validator", "npx"),
@@ -340,20 +339,44 @@ FREESURFER_TOOL_STAGES = {
 
 
 def tool_environment(
-    subjects_dir: str = "/usr/local/freesurfer/subjects",
+    subjects_dir: Optional[str] = None,
+    *,
+    fsl_dir: Optional[str] = None,
+    freesurfer_home: Optional[str] = None,
 ) -> Dict[str, str]:
+    fsl_root = Path(
+        fsl_dir or os.environ.get("FSLDIR") or DEFAULT_FSL_DIR
+    ).expanduser().resolve()
+    freesurfer_root = Path(
+        freesurfer_home
+        or os.environ.get("FREESURFER_HOME")
+        or DEFAULT_FREESURFER_HOME
+    ).expanduser().resolve()
+    subjects_root = Path(
+        subjects_dir or os.environ.get("SUBJECTS_DIR") or DEFAULT_SUBJECTS_DIR
+    ).expanduser().resolve()
     current_path = os.environ.get("PATH", "")
+    path_prefix = (
+        str(fsl_root / "fslpython/envs/fslpython/bin"),
+        str(fsl_root / "bin"),
+        str(freesurfer_root / "bin"),
+    )
     return {
-        "FSLDIR": "/usr/local/fsl",
-        "FREESURFER_HOME": "/usr/local/freesurfer",
-        "SUBJECTS_DIR": subjects_dir,
+        "FSLDIR": str(fsl_root),
+        "FREESURFER_HOME": str(freesurfer_root),
+        "SUBJECTS_DIR": str(subjects_root),
         "FSLOUTPUTTYPE": "NIFTI_GZ",
-        "PATH": ":".join([*TOOL_PATH_PREFIX, current_path]),
+        "PATH": ":".join([*path_prefix, current_path]),
     }
 
 
 def runtime_environment(config: PipelineConfig) -> Dict[str, str]:
-    return tool_environment(config.data["freesurfer"]["subjects_dir"])
+    execution = config.data["execution"]
+    return tool_environment(
+        config.data["freesurfer"]["subjects_dir"],
+        fsl_dir=execution["fsl_dir"],
+        freesurfer_home=execution["freesurfer_home"],
+    )
 
 
 def _command_metadata(command: str, search_path: str) -> str:

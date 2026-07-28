@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import nibabel as nib
 import numpy as np
 import pytest
 
@@ -56,6 +57,24 @@ def test_runtime_prefers_pinned_dcm2niix(tmp_path: Path):
     )
 
 
+def test_runtime_uses_configured_tool_roots_not_current_tool_environment(
+    tmp_path: Path, monkeypatch
+):
+    data = minimal_config(tmp_path)
+    data["execution"]["fsl_dir"] = str(tmp_path / "configured-fsl")
+    data["execution"]["freesurfer_home"] = str(tmp_path / "configured-freesurfer")
+    data["freesurfer"]["subjects_dir"] = str(tmp_path / "configured-subjects")
+    monkeypatch.setenv("FSLDIR", str(tmp_path / "ambient-fsl"))
+    monkeypatch.setenv("FREESURFER_HOME", str(tmp_path / "ambient-freesurfer"))
+    monkeypatch.setenv("SUBJECTS_DIR", str(tmp_path / "ambient-subjects"))
+    environment = runtime_environment(PipelineConfig.from_dict(data))
+    assert environment["FSLDIR"] == str(tmp_path / "configured-fsl")
+    assert environment["FREESURFER_HOME"] == str(tmp_path / "configured-freesurfer")
+    assert environment["SUBJECTS_DIR"] == str(tmp_path / "configured-subjects")
+    expected_prefix = str(tmp_path / "configured-fsl" / "fslpython/envs/fslpython/bin")
+    assert environment["PATH"].startswith(expected_prefix + ":")
+
+
 def test_cli_defaults_stop_before_glm():
     parser = build_parser()
     run_args = parser.parse_args(["run", "--config", "pipeline.yaml"])
@@ -99,9 +118,23 @@ def test_cli_defaults_stop_before_glm():
             "sub-03",
             "--sessions",
             "07,09,10",
+            "--force",
+            "qc_report",
         ]
     )
     assert multi_args.handler is _run_glm_sessions
+    assert multi_args.force == "qc_report"
+
+
+def test_resume_help_explains_inclusive_reusable_start_stage(capsys):
+    parser = build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["resume", "--help"])
+    help_text = capsys.readouterr().out
+    normalized_help = " ".join(help_text.split())
+    assert "included stage" in help_text
+    assert "does not mean after the stage" in normalized_help
+    assert "may still be reused unless --force is specified" in normalized_help
 
 
 def test_glm_session_parser_matches_legacy_comma_separated_input():
@@ -162,8 +195,15 @@ def test_run_glm_sessions_orders_sessions_and_accumulates_offsets(
         encoding="utf-8",
     )
 
+    preflight = []
+
+    def resolve_auto_runs(config):
+        session = config.data["selection"]["sessions"][0]
+        preflight.append(session)
+        return config
+
     monkeypatch.setattr(
-        "fmri_pipeline.cli._config_with_auto_runs", lambda config: config
+        "fmri_pipeline.cli._config_with_auto_runs", resolve_auto_runs
     )
     captured = []
     fail_first = False
@@ -174,8 +214,13 @@ def test_run_glm_sessions_orders_sessions_and_accumulates_offsets(
             captured.append(config)
 
         def run(self, **kwargs):
-            assert kwargs["target_stage"] == "mask_betas"
+            assert kwargs["target_stage"] == "qc_report"
             assert kwargs["start_stage"] == "validate_design"
+            snapshot = (
+                Path(self.config.data["outputs"]["qc_dir"])
+                / f"resolved_pipeline.{kwargs['run_id']}.yaml"
+            )
+            self.config.save(snapshot)
             if fail_first and self.config.data["selection"]["sessions"][0] == "ses-01":
                 raise RuntimeError("synthetic first-session failure")
             return kwargs["run_id"]
@@ -203,9 +248,35 @@ def test_run_glm_sessions_orders_sessions_and_accumulates_offsets(
         config.data["beta_extraction"]["start_stim_idx"] for config in captured
     ] == [0, 4]
     report = json.loads((tmp_path / "batch_glm_sessions.json").read_text())
+    assert report["target_stage"] == "qc_report"
+    assert [item["start_stim_idx"] for item in report["offset_plan"]] == [0, 4]
     assert report["results"][0]["end_stim_idx"] == 3
     assert report["results"][1]["start_stim_idx"] == 4
     assert report["results"][1]["end_stim_idx"] == 7
+
+    captured.clear()
+    preflight.clear()
+    result = _run_glm_sessions(
+        SimpleNamespace(
+            batch=str(batch),
+            subject="sub-01",
+            sessions="02",
+            force=None,
+            continue_on_error=False,
+        )
+    )
+    assert result == 0
+    assert len(captured) == 1
+    assert preflight == ["ses-01", "ses-02"]
+    assert captured[0].data["selection"]["sessions"][0] == "ses-02"
+    assert captured[0].data["beta_extraction"]["start_stim_idx"] == 4
+    report = json.loads((tmp_path / "batch_glm_sessions.json").read_text())
+    assert report["results"][0]["start_stim_idx"] == 4
+    snapshot = PipelineConfig.from_file(
+        tmp_path
+        / "ses-02/work/qc/resolved_pipeline.sub-01-ses-02-glm.yaml"
+    )
+    assert snapshot.data["beta_extraction"]["start_stim_idx"] == 4
 
     captured.clear()
     fail_first = True
@@ -221,10 +292,33 @@ def test_run_glm_sessions_orders_sessions_and_accumulates_offsets(
     assert result == 2
     assert [
         config.data["beta_extraction"]["start_stim_idx"] for config in captured
-    ] == [0, 0]
+    ] == [0, 4]
     report = json.loads((tmp_path / "batch_glm_sessions.json").read_text())
     assert [item["status"] for item in report["results"]] == ["failed", "completed"]
-    assert report["results"][1]["start_stim_idx"] == 0
+    assert report["results"][1]["start_stim_idx"] == 4
+
+    captured.clear()
+
+    def fail_prefix_preflight(config):
+        session = config.data["selection"]["sessions"][0]
+        if session == "ses-01":
+            raise FileNotFoundError("ses-01 design is missing")
+        return config
+
+    monkeypatch.setattr(
+        "fmri_pipeline.cli._config_with_auto_runs", fail_prefix_preflight
+    )
+    with pytest.raises(FileNotFoundError, match="ses-01 design is missing"):
+        _run_glm_sessions(
+            SimpleNamespace(
+                batch=str(batch),
+                subject="sub-01",
+                sessions="02",
+                force=None,
+                continue_on_error=False,
+            )
+        )
+    assert captured == []
 
 
 def test_cli_exposes_batch_and_pending_design_workflow():
@@ -459,7 +553,10 @@ def test_surface_first_fingerprints_track_projected_bold_and_hemisphere_glm(
     assert _stage_input_fingerprint(config, "volume_to_surface") != first_finalize
 
 
-def test_plan_and_runtime_share_pinned_tool_path(tmp_path: Path):
+def test_plan_and_runtime_share_pinned_tool_path(tmp_path: Path, monkeypatch):
+    for name in ("FSLDIR", "FREESURFER_HOME", "SUBJECTS_DIR"):
+        monkeypatch.delenv(name, raising=False)
+
     config = PipelineConfig.from_dict(minimal_config(tmp_path))
     expected = "/usr/local/fsl/fslpython/envs/fslpython/bin:"
     assert tool_environment()["PATH"].startswith(expected)
@@ -481,7 +578,10 @@ def test_auto_runs_discovers_completed_preprocessing_and_validates_bids_design(
     tmp_path: Path,
 ):
     data = minimal_config(tmp_path)
+    data["beta_extraction"]["stimuli_per_run"] = 1
     design = np.zeros((1, 3, 5, 4), dtype=np.float32)
+    design[0, 0, 0, 0] = 1
+    design[0, 2, 0, 0] = 1
     design_path = tmp_path / "design.npy"
     np.save(design_path, design)
     data["glm"]["design"]["path"] = str(design_path)
@@ -492,7 +592,12 @@ def test_auto_runs_discovers_completed_preprocessing_and_validates_bids_design(
     for run in ("01", "03"):
         run_dir = preproc_session / f"run-{run}"
         run_dir.mkdir(parents=True)
-        (run_dir / "f_downsampled.nii.gz").write_bytes(b"functional")
+        nib.save(
+            nib.Nifti1Image(
+                np.zeros((2, 2, 2, 7), dtype=np.float32), np.eye(4)
+            ),
+            run_dir / "f_downsampled.nii.gz",
+        )
     (preproc_session / "run-02").mkdir()
 
     func = (
@@ -515,4 +620,5 @@ def test_auto_runs_discovers_completed_preprocessing_and_validates_bids_design(
     )
     assert report["valid"] is True
     assert report["runs"] == ["01", "03"]
+    assert [item["events"] for item in report["design_alignment"]] == [1, 1]
     assert report["ignored_run_directories"] == [str(preproc_session / "run-02")]

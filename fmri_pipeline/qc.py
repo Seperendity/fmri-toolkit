@@ -1246,7 +1246,7 @@ def write_preprocessing_qc_report(
         "run_id": run_id,
         "subject": subject,
         "session": session,
-        "tasks": list(tasks),
+        "tasks": execution_tasks,
         "reports": {
             **existing_reports,
             "preprocessing_visual_qc": payload,
@@ -1265,7 +1265,7 @@ def write_preprocessing_qc_report(
             subject=subject,
             session=session,
             runs=selected_runs,
-            tasks=tasks,
+            tasks=execution_tasks,
             payload=payload,
             reportlets=reportlets,
         ),

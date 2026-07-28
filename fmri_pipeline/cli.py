@@ -22,7 +22,11 @@ from .batch import (
 from .bids_resolver import BidsResolver
 from .commands import CommandRunner
 from .config import ConfigError, PipelineConfig
-from .design import load_design_runs, trial_keep_mask
+from .design import (
+    load_design_runs,
+    trial_keep_mask,
+    validate_design_alignment,
+)
 from .discovery import build_sample_plan, discover_dicom, manifest_payload
 from .orchestrator import (
     STAGES,
@@ -187,7 +191,17 @@ def _config_with_auto_runs(config: PipelineConfig) -> PipelineConfig:
 
     indices = [int(run) - 1 for run in runs]
     design = config.data["glm"]["design"]
-    load_design_runs(design["path"], indices)
+    design_runs, design_summary = load_design_runs(design["path"], indices)
+    functional_paths = [path for _, path in discovered]
+    design_alignment = validate_design_alignment(
+        design_runs,
+        functional_paths,
+        int(config.data["glm"]["drop_last_trs"]),
+        run_labels=runs,
+        expected_events_per_run=int(
+            config.data["beta_extraction"]["stimuli_per_run"]
+        ),
+    )
     resolver = BidsResolver(config.data["outputs"]["bids_dir"])
     bold_sidecars = []
     for run in runs:
@@ -229,9 +243,11 @@ def _config_with_auto_runs(config: PipelineConfig) -> PipelineConfig:
             "session": session,
             "session_dir": str(session_dir),
             "runs": runs,
-            "functional_paths": [str(path) for _, path in discovered],
+            "functional_paths": [str(path) for path in functional_paths],
             "bold_sidecars": bold_sidecars,
             "selected_run_indices": indices,
+            "design_summary": design_summary.__dict__,
+            "design_alignment": design_alignment,
             "ignored_run_directories": ignored,
         },
     )
@@ -291,24 +307,54 @@ def _run_glm_sessions(args: argparse.Namespace) -> int:
             "requested sessions are absent from the batch: " + ", ".join(missing)
         )
 
+    batch_order = [item["session"] for item in payload["sessions"]]
+    last_requested = max(batch_order.index(session) for session in requested)
+    offset_sessions = batch_order[: last_requested + 1]
     resolved = []
-    for session in requested:
+    next_stimulus = 0
+    for session in offset_sessions:
         config = _config_with_auto_runs(
             PipelineConfig.from_file(Path(items[session]["config"]))
         )
+        config_subject = config.data["selection"]["subjects"][0]
+        config_session = config.data["selection"]["sessions"][0]
+        if config_subject != subject or config_session != session:
+            raise ValueError(
+                f"batch session {session} points to config for "
+                f"{config_subject}/{config_session}"
+            )
         extraction = config.data["beta_extraction"]
         keep = trial_keep_mask(
             len(config.data["selection"]["runs"]),
             int(extraction["stimuli_per_run"]),
             extraction["remove_every_n"],
         )
-        resolved.append((session, config, int(keep.sum())))
-
-    results = []
-    next_stimulus = 0
-    for session, base_config, kept_stimuli in resolved:
+        kept_stimuli = int(keep.sum())
+        if kept_stimuli < 1:
+            raise ValueError(f"{session}: trial filtering removes every stimulus")
         start_stimulus = next_stimulus
         stop_stimulus = start_stimulus + kept_stimuli
+        resolved.append(
+            {
+                "session": session,
+                "config": config,
+                "runs": config.data["selection"]["runs"],
+                "num_stimuli": kept_stimuli,
+                "start_stim_idx": start_stimulus,
+                "end_stim_idx": stop_stimulus - 1,
+                "requested": session in requested,
+            }
+        )
+        next_stimulus = stop_stimulus
+
+    results = []
+    for plan in resolved:
+        if not plan["requested"]:
+            continue
+        session = str(plan["session"])
+        base_config = plan["config"]
+        start_stimulus = int(plan["start_stim_idx"])
+        stop_stimulus = int(plan["end_stim_idx"]) + 1
         data = copy.deepcopy(base_config.data)
         data["beta_extraction"]["start_stim_idx"] = start_stimulus
         config = PipelineConfig(data, base_config.source)
@@ -317,18 +363,17 @@ def _run_glm_sessions(args: argparse.Namespace) -> int:
         run_id = f"{subject}-{session}-glm"
         try:
             identifier = orchestrator.run(
-                target_stage="mask_betas",
+                target_stage="qc_report",
                 start_stage="validate_design",
                 run_id=run_id,
                 force_stage=args.force,
             )
-            next_stimulus = stop_stimulus
             results.append(
                 {
                     "session": session,
                     "run_id": identifier,
                     "status": "completed",
-                    "runs": config.data["selection"]["runs"],
+                    "runs": plan["runs"],
                     "start_stim_idx": start_stimulus,
                     "end_stim_idx": stop_stimulus - 1,
                 }
@@ -339,6 +384,9 @@ def _run_glm_sessions(args: argparse.Namespace) -> int:
                     "session": session,
                     "run_id": run_id,
                     "status": "failed",
+                    "runs": plan["runs"],
+                    "start_stim_idx": start_stimulus,
+                    "end_stim_idx": stop_stimulus - 1,
                     "error": str(error),
                 }
             )
@@ -351,8 +399,12 @@ def _run_glm_sessions(args: argparse.Namespace) -> int:
         "batch": str(batch_path),
         "subject": subject,
         "sessions": requested,
-        "target_stage": "mask_betas",
+        "target_stage": "qc_report",
         "auto_runs": True,
+        "offset_plan": [
+            {key: value for key, value in plan.items() if key != "config"}
+            for plan in resolved
+        ],
         "results": results,
         "valid": len(results) == len(requested)
         and all(item["status"] == "completed" for item in results),
@@ -575,8 +627,8 @@ def build_parser() -> argparse.ArgumentParser:
     glm_sessions = subparsers.add_parser(
         "run-glm-sessions",
         help=(
-            "run GLMsingle, surface projection, and beta masking for selected "
-            "sessions"
+            "run GLMsingle, surface projection, beta masking, and final QC for "
+            "selected sessions"
         ),
     )
     glm_sessions.add_argument("--batch", required=True)
@@ -594,6 +646,7 @@ def build_parser() -> argparse.ArgumentParser:
             "glmsingle",
             "volume_to_surface",
             "mask_betas",
+            "qc_report",
         ),
     )
     glm_sessions.add_argument("--continue-on-error", action="store_true")
@@ -609,7 +662,15 @@ def build_parser() -> argparse.ArgumentParser:
     run = subparsers.add_parser("run", help="run the deterministic pipeline")
     run.add_argument("--config", required=True)
     run.add_argument("--stage", default="validate_design", choices=stage_choices)
-    run.add_argument("--from-stage", choices=STAGES)
+    run.add_argument(
+        "--from-stage",
+        choices=STAGES,
+        help=(
+            "set an explicit dependency-chain boundary at this included stage; "
+            "this does not mean after the stage, and matching results may still "
+            "be reused unless --force is specified"
+        ),
+    )
     run.add_argument(
         "--auto-runs",
         action="store_true",
@@ -625,7 +686,15 @@ def build_parser() -> argparse.ArgumentParser:
     resume = subparsers.add_parser("resume", help="resume the latest or specified run")
     resume.add_argument("--config", required=True)
     resume.add_argument("--stage", default="validate_design", choices=stage_choices)
-    resume.add_argument("--from-stage", choices=STAGES)
+    resume.add_argument(
+        "--from-stage",
+        choices=STAGES,
+        help=(
+            "set an explicit dependency-chain boundary at this included stage; "
+            "this does not mean after the stage, and matching results may still "
+            "be reused unless --force is specified"
+        ),
+    )
     resume.add_argument(
         "--auto-runs",
         action="store_true",

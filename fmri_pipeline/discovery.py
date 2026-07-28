@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 
 import numpy as np
@@ -11,7 +12,12 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
 
 from .commands import CommandRunner
-from .config import PipelineConfig
+from .config import (
+    DEFAULT_FREESURFER_HOME,
+    DEFAULT_FSL_DIR,
+    DEFAULT_SUBJECTS_DIR,
+    PipelineConfig,
+)
 from .design import load_design_array
 
 
@@ -30,6 +36,11 @@ class DicomSeries:
     effective_echo_spacing: Optional[float]
     phase_encoding_direction: Optional[str]
     slice_timing_count: int
+
+
+def _environment_path(name: str, default: str) -> str:
+    value = os.environ.get(name) or default
+    return str(Path(value).expanduser().resolve())
 
 
 def classify_series(metadata: Dict[str, Any]) -> str:
@@ -362,6 +373,9 @@ def build_sample_plan(
         "logs_dir": str(work / "logs"),
         "state_db": str(work / "state.sqlite"),
     }
+    fsl_dir = _environment_path("FSLDIR", DEFAULT_FSL_DIR)
+    freesurfer_home = _environment_path("FREESURFER_HOME", DEFAULT_FREESURFER_HOME)
+    subjects_dir = _environment_path("SUBJECTS_DIR", DEFAULT_SUBJECTS_DIR)
     data: Dict[str, Any] = {
         "schema_version": 1,
         "dataset": {
@@ -382,7 +396,7 @@ def build_sample_plan(
         "conversion": {
             "enabled": True,
             "overwrite": False,
-            "command": "/root/anaconda3/bin/dcm2bids",
+            "command": "dcm2bids",
             "dcm2bids_config": str(dcm_config),
             "series_rules": [],
         },
@@ -434,7 +448,7 @@ def build_sample_plan(
         },
         "freesurfer": {
             "mode": "existing",
-            "subjects_dir": "/usr/local/freesurfer/subjects",
+            "subjects_dir": subjects_dir,
             "subject_mapping": (
                 {subject: freesurfer_subject} if freesurfer_subject else {}
             ),
@@ -442,7 +456,9 @@ def build_sample_plan(
         "surface": {
             "space": "fsaverage5",
             "smoothing_fwhm": 4.0,
-            "mask": "/usr/local/freesurfer/subjects/fsaverage5/label/{hemi}.nsdgeneral.mgz",
+            "mask": str(
+                Path(subjects_dir) / "fsaverage5/label/{hemi}.nsdgeneral.mgz"
+            ),
             "functional_projection": {
                 "interpolation": "trilin",
                 "projection_fraction": 0.5,
@@ -460,6 +476,8 @@ def build_sample_plan(
         },
         "execution": {
             "runner": "local",
+            "fsl_dir": fsl_dir,
+            "freesurfer_home": freesurfer_home,
             "max_cpus": 4,
             "max_memory_gb": 64,
             "overwrite": False,
