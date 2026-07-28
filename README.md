@@ -523,19 +523,55 @@ GLMsingle，再把 single-trial beta 投影并平滑到 surface。新规划默�
 
 | 部分 | 内容 |
 |---|---|
-| T1 | 原始与脑提取结果、GM/WM mask 轮廓 |
+| T1 | 原始与脑提取结果、GM/WM mask 轮廓、FreeSurfer white/pial 边界 |
 | 场图 | magnitude 背景上的 rad/s fieldmap |
 | Slice timing | 同一时间点校正前后及绝对差异 |
 | 运动校正 | MCFLIRT 平移、旋转、Power FD 与校正前后快照 |
-| SDC 与配准 | T1 背景上的校正前后 EPI 等值线 |
+| SDC | native mean EPI 上的 voxel-shift 场、位移分位数和绝对位移极值 |
+| BOLD→T1 配准 | 21 个共用切点、独立稳健亮度、WM 轮廓和悬停 1 秒 flicker |
 | 重采样 | 高分辨率配准结果与最终 2 mm 数据 |
 | 时序质量 | FD、DVARS、global signal、carpet plot 与 voxelwise tSNR |
+| Surface BOLD | 实际 LH/RH 投影结果的 tSNR、覆盖率及 inflated lateral/medial 视图 |
 | 执行状态 | stage 完成状态和错误信息 |
 
 Power FD 使用 MCFLIRT 的前三列旋转参数、后三列平移参数和 50 mm 头部半径计算。
 报告中的 `0.5 mm` 仅为视觉参考线；DVARS 保留 BOLD intensity units。所有指标均为
 描述性 QC，不会自动给出科学意义上的通过或失败结论。报告顶部始终标记
 `Visual review required`，执行成功也不能替代人工影像检查。
+
+### 合成 QC 示例
+
+下列 reportlets 完全由固定随机种子的合成时间序列、解析生成的 EPI/WM 体积和标准
+`fsaverage5` 模板上的合成 tSNR 构建，不包含参与者扫描、指标、路径或采集元数据。
+图片只演示报告布局和判读模式，不代表任何实际数据集的质量。
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/assets/qc-temporal-synthetic.png">
+        <img src="docs/assets/qc-temporal-synthetic.png" width="100%" alt="Synthetic temporal QC">
+      </a>
+      <br><strong>Temporal stability</strong>
+      <br><sub>FD、DVARS、global signal 与 carpet plot；检查尖峰、漂移和同步条纹。</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="docs/assets/qc-surface-synthetic.png">
+        <img src="docs/assets/qc-surface-synthetic.png" width="100%" alt="Synthetic surface tSNR QC">
+      </a>
+      <br><strong>Surface tSNR</strong>
+      <br><sub>标准模板上的合成 tSNR；检查大面积低信号和半球不对称。</sub>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center" valign="top">
+      <a href="docs/assets/qc-registration-synthetic.png">
+        <img src="docs/assets/qc-registration-synthetic.png" width="92%" alt="Synthetic EPI to T1 registration QC">
+      </a>
+      <br><strong>BOLD-to-T1 registration</strong>
+      <br><sub>合成 EPI 与 white-matter 轮廓的 21-cut 检查；关注边界贴合、方向和覆盖。</sub>
+    </td>
+  </tr>
+</table>
 
 最终 beta 数组的语义为：
 

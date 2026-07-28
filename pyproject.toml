@@ -21,6 +21,7 @@ dependencies = [
   "PyYAML",
   "nibabel",
   "matplotlib",
+  "nilearn",
 ]
 
 [project.optional-dependencies]

@@ -4,6 +4,7 @@ from pathlib import Path
 import nibabel as nib
 import numpy as np
 import pytest
+from nibabel.freesurfer.io import write_geometry, write_morph_data
 
 from fmri_pipeline.config import PipelineConfig
 from fmri_pipeline.qc import (
@@ -18,6 +19,40 @@ def _save_nifti(path: Path, data: np.ndarray) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     nib.save(nib.Nifti1Image(data.astype(np.float32), np.eye(4)), path)
     return path
+
+
+def _save_mgh(path: Path, data: np.ndarray) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    nib.save(nib.MGHImage(data.astype(np.float32), np.eye(4)), path)
+    return path
+
+
+def _write_test_surface(surf_dir: Path, hemi: str) -> int:
+    surf_dir.mkdir(parents=True, exist_ok=True)
+    vertices = np.array(
+        [
+            [-1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float32,
+    )
+    faces = np.array(
+        [
+            [0, 2, 5], [2, 1, 5], [1, 3, 5], [3, 0, 5],
+            [2, 0, 4], [1, 2, 4], [3, 1, 4], [0, 3, 4],
+        ],
+        dtype=np.int32,
+    )
+    write_geometry(str(surf_dir / f"{hemi}.inflated"), vertices, faces)
+    write_morph_data(
+        str(surf_dir / f"{hemi}.sulc"),
+        np.linspace(-1.0, 1.0, vertices.shape[0], dtype=np.float32),
+    )
+    return int(vertices.shape[0])
 
 
 def _bold_data(shape=(6, 7, 8, 9)) -> np.ndarray:
@@ -75,6 +110,8 @@ def test_visual_qc_report_is_self_contained_and_covers_preprocessing_stages(
     tmp_path: Path,
 ):
     data = minimal_config(tmp_path)
+    subjects_dir = tmp_path / "subjects"
+    data["freesurfer"]["subjects_dir"] = str(subjects_dir)
     config = PipelineConfig.from_dict(data)
     outputs = config.data["outputs"]
     subject = "sub-01"
@@ -125,6 +162,16 @@ def test_visual_qc_report_is_self_contained_and_covers_preprocessing_stages(
     fieldmap = np.linspace(-20, 20, t1.size, dtype=np.float32).reshape(t1.shape)
     _save_nifti(anatomy / "fmap_rads.nii.gz", fieldmap)
 
+    recon_dir = subjects_dir / "sub01" / "mri"
+    _save_mgh(recon_dir / "brainmask.mgz", t1)
+    ribbon = np.zeros_like(t1)
+    ribbon[1:-1, 1:-1, 1:-1] = 3
+    ribbon[2:-2, 2:-2, 2:-2] = 2
+    _save_mgh(recon_dir / "ribbon.mgz", ribbon)
+    template_surf = subjects_dir / "fsaverage5" / "surf"
+    n_vertices = _write_test_surface(template_surf, "lh")
+    assert _write_test_surface(template_surf, "rh") == n_vertices
+
     run_dir = Path(outputs["preproc_dir"]) / subject / session / "run-01"
     _save_nifti(run_dir / "f_skip_stc.nii.gz", bold + 0.2)
     _save_nifti(run_dir / "f_skip_stc_mc.nii.gz", bold + 0.4)
@@ -133,8 +180,13 @@ def test_visual_qc_report_is_self_contained_and_covers_preprocessing_stages(
     run_dir.mkdir(parents=True, exist_ok=True)
     np.savetxt(run_dir / "f_skip_stc_mc.nii.gz.par", motion)
     _save_nifti(
-        run_dir / "f_skip_stc_mc_fm_epi_reg_1vol.nii.gz",
+        run_dir / "f_skip_stc_mc.nii.gz_mean_reg.nii.gz",
         bold[..., bold.shape[3] // 2],
+    )
+    voxel_shift = np.linspace(-2, 2, t1.size, dtype=np.float32).reshape(t1.shape)
+    _save_nifti(
+        run_dir / "f_skip_stc_mc_fm_fieldmaprads2epi_shift.nii.gz",
+        voxel_shift,
     )
     _save_nifti(
         run_dir / "f_skip_stc_mc_fm_1vol.nii.gz",
@@ -142,6 +194,17 @@ def test_visual_qc_report_is_self_contained_and_covers_preprocessing_stages(
     )
     _save_nifti(run_dir / "f_skip_stc_mc_fm.nii.gz", bold + 0.5)
     _save_nifti(run_dir / "f_downsampled.nii.gz", bold + 0.5)
+
+    surface_run = (
+        Path(outputs["surface_dir"]) / "functional" / subject / session / "run-01"
+    )
+    for hemi_offset, hemi in enumerate(("lh", "rh")):
+        surface = np.zeros((n_vertices, 1, 1, bold.shape[3]), dtype=np.float32)
+        for vertex in range(1, n_vertices):
+            surface[vertex, 0, 0, :] = (
+                100 + vertex + hemi_offset + np.sin(np.arange(bold.shape[3]))
+            )
+        _save_nifti(surface_run / f"{hemi}.func.fs5.nii.gz", surface)
 
     outputs_written = write_preprocessing_qc_report(
         config,
@@ -168,10 +231,22 @@ def test_visual_qc_report_is_self_contained_and_covers_preprocessing_stages(
     assert metrics["automatic_scientific_pass"] is None
     assert metrics["runs"]["01"]["motion"]["mean_fd_mm"] > 0
     assert metrics["runs"]["01"]["temporal"]["median_tsnr"] > 0
+    assert metrics["runs"]["01"]["voxel_shift"][
+        "p95_absolute_voxel_shift"
+    ] > 0
+    assert metrics["runs"]["01"]["surface_temporal"]["median_tsnr"] > 0
+    assert metrics["runs"]["01"]["surface_temporal"]["coverage_percent"] > 0
+    assert not any(
+        "epi_reg_1vol" in warning for warning in metrics["warnings"]
+    )
     assert "<svg" in html_report
     assert "Slice-timing correction" in html_report
     assert "Head motion and framewise displacement" in html_report
-    assert "Distortion correction and EPI-to-T1 registration" in html_report
+    assert "Susceptibility distortion field" in html_report
+    assert "BOLD-to-T1 registration" in html_report
+    assert "FreeSurfer surface reconstruction" in html_report
+    assert "Projected surface tSNR (fsaverage5)" in html_report
+    assert "flickerAnimation" in html_report
     assert "Temporal signals and carpet plot" in html_report
     assert "Visual review required" in html_report
     assert "src=\"http" not in html_report

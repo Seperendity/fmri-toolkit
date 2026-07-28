@@ -39,6 +39,7 @@ class Reportlet:
     title: str
     description: str
     path: Optional[Path] = None
+    alternate_path: Optional[Path] = None
     warning: Optional[str] = None
     inputs: Tuple[Path, ...] = ()
 
@@ -372,6 +373,282 @@ def _plot_registration(
     return _save_figure(figure, path)
 
 
+def _cut_indices(mask: np.ndarray, cuts: int = 7) -> Dict[int, List[int]]:
+    """Choose evenly spaced cuts inside the nonzero bounding box."""
+
+    if mask.ndim != 3:
+        raise ValueError(f"cut mask must be 3D, got shape {mask.shape}")
+    foreground = np.isfinite(mask) & (mask > 0)
+    indices: Dict[int, List[int]] = {}
+    for image_axis in range(3):
+        collapsed = np.count_nonzero(
+            foreground,
+            axis=tuple(axis for axis in range(3) if axis != image_axis),
+        )
+        occupied = np.flatnonzero(collapsed)
+        lower = int(occupied[0]) if occupied.size else 0
+        upper = int(occupied[-1]) if occupied.size else mask.shape[image_axis] - 1
+        indices[image_axis] = [
+            int(value)
+            for value in np.rint(
+                np.linspace(lower, upper, num=cuts + 2)[1:-1]
+            )
+        ]
+    return indices
+
+
+def _plot_registration_mosaic(
+    background: np.ndarray,
+    path: Path,
+    *,
+    cuts: Mapping[int, Sequence[int]],
+    contours: Sequence[Tuple[str, np.ndarray, str]] = (),
+) -> Path:
+    """Render the NiReports-style 7-cut mosaic used for image flicker."""
+
+    for label, contour, _ in contours:
+        if contour.shape != background.shape:
+            raise ValueError(
+                f"{label} grid {contour.shape} does not match background "
+                f"{background.shape}"
+            )
+    figure, axes = plt.subplots(
+        3,
+        7,
+        figsize=(14, 6.3),
+        squeeze=False,
+        constrained_layout=True,
+    )
+    limits = _positive_limits(background)
+    for row, (image_axis, orientation) in enumerate(
+        ((2, "Axial"), (0, "Sagittal"), (1, "Coronal"))
+    ):
+        for column, index in enumerate(cuts[image_axis]):
+            axis = axes[row, column]
+            axis.imshow(
+                _slice(background, image_axis, int(index)),
+                cmap="gray",
+                vmin=limits[0],
+                vmax=limits[1],
+                interpolation="nearest",
+            )
+            for _, contour, color in contours:
+                plane = _slice(contour, image_axis, int(index))
+                if np.nanmax(plane) > 0:
+                    axis.contour(
+                        plane,
+                        levels=[0.5],
+                        colors=[color],
+                        linewidths=0.5,
+                    )
+            if column == 0:
+                axis.text(
+                    -0.04,
+                    0.5,
+                    orientation,
+                    transform=axis.transAxes,
+                    ha="right",
+                    va="center",
+                    fontsize=9,
+                )
+            axis.set_axis_off()
+    if contours:
+        figure.legend(
+            handles=[
+                plt.Line2D([0], [0], color=color, lw=1.5, label=label)
+                for label, _, color in contours
+            ],
+            loc="lower center",
+            ncol=len(contours),
+            frameon=False,
+        )
+    return _save_figure(figure, path)
+
+
+def _voxel_shift_metrics(
+    background: np.ndarray, voxel_shift: np.ndarray
+) -> Dict[str, Any]:
+    if background.shape != voxel_shift.shape:
+        raise ValueError(
+            f"EPI grid {background.shape} does not match voxel-shift grid "
+            f"{voxel_shift.shape}"
+        )
+    positive = background[np.isfinite(background) & (background > 0)]
+    threshold = 0.2 * float(np.percentile(positive, 98)) if positive.size else 0.0
+    mask = np.isfinite(background) & (background > threshold)
+    valid = mask & np.isfinite(voxel_shift)
+    values = voxel_shift[valid]
+    if not values.size:
+        raise ValueError("voxel-shift map has no finite values in the EPI mask")
+    absolute = np.abs(values)
+    return {
+        "units": "voxels",
+        "mask_threshold": float(threshold),
+        "mask_voxels": int(values.size),
+        "median_voxel_shift": float(np.median(values)),
+        "p05_voxel_shift": float(np.percentile(values, 5)),
+        "p95_voxel_shift": float(np.percentile(values, 95)),
+        "p95_absolute_voxel_shift": float(np.percentile(absolute, 95)),
+        "max_absolute_voxel_shift": float(np.max(absolute)),
+    }
+
+
+def _plot_voxel_shift_mosaic(
+    background: np.ndarray, voxel_shift: np.ndarray, path: Path
+) -> Path:
+    metrics = _voxel_shift_metrics(background, voxel_shift)
+    cuts = _cut_indices(background)
+    figure, axes = plt.subplots(
+        3,
+        7,
+        figsize=(14, 6.5),
+        squeeze=False,
+        constrained_layout=True,
+    )
+    limits = _positive_limits(background)
+    vmax = max(
+        float(metrics["p95_absolute_voxel_shift"]),
+        np.finfo(np.float32).eps,
+    )
+    image = None
+    for row, (image_axis, orientation) in enumerate(
+        ((2, "Axial"), (0, "Sagittal"), (1, "Coronal"))
+    ):
+        for column, index in enumerate(cuts[image_axis]):
+            axis = axes[row, column]
+            background_plane = _slice(background, image_axis, int(index))
+            axis.imshow(
+                background_plane,
+                cmap="gray",
+                vmin=limits[0],
+                vmax=limits[1],
+                interpolation="nearest",
+            )
+            shift_plane = _slice(voxel_shift, image_axis, int(index))
+            overlay = np.ma.masked_where(
+                background_plane <= float(metrics["mask_threshold"]),
+                shift_plane,
+            )
+            image = axis.imshow(
+                overlay,
+                cmap="coolwarm",
+                vmin=-vmax,
+                vmax=vmax,
+                alpha=0.72,
+                interpolation="nearest",
+            )
+            if column == 0:
+                axis.text(
+                    -0.04,
+                    0.5,
+                    orientation,
+                    transform=axis.transAxes,
+                    ha="right",
+                    va="center",
+                    fontsize=9,
+                )
+            axis.set_axis_off()
+    if image is not None:
+        figure.colorbar(
+            image,
+            ax=list(axes.ravel()),
+            shrink=0.72,
+            label="Voxel shift (voxels)",
+        )
+    return _save_figure(figure, path)
+
+
+def _surface_temporal_metrics(
+    functional: Path,
+) -> Tuple[Dict[str, Any], np.ndarray]:
+    image = nib.load(str(functional))
+    if len(image.shape) < 2 or image.shape[-1] < 2:
+        raise ValueError(
+            f"expected a surface series with at least two time points: {functional}"
+        )
+    data = np.asarray(image.dataobj, dtype=np.float32).reshape(-1, image.shape[-1])
+    finite = np.isfinite(data)
+    nonfinite_count = int(data.size - np.count_nonzero(finite))
+    if nonfinite_count:
+        np.nan_to_num(data, copy=False)
+    epsilon = np.finfo(np.float32).eps
+    finite_vertices = np.all(finite, axis=1)
+    coverage = finite_vertices & np.any(np.abs(data) > epsilon, axis=1)
+    temporal_mean = np.mean(data, axis=1, dtype=np.float64)
+    temporal_std = np.std(data, axis=1, dtype=np.float64)
+    valid = coverage & (temporal_mean > 0) & (temporal_std > epsilon)
+    tsnr = np.full(data.shape[0], np.nan, dtype=np.float32)
+    tsnr[valid] = (temporal_mean[valid] / temporal_std[valid]).astype(np.float32)
+    values = tsnr[np.isfinite(tsnr)]
+    if not values.size:
+        raise ValueError(f"surface series has no valid tSNR vertices: {functional}")
+    metrics = {
+        "path": str(functional),
+        "shape": [int(value) for value in image.shape],
+        "n_vertices": int(data.shape[0]),
+        "n_timepoints": int(data.shape[1]),
+        "covered_vertices": int(np.count_nonzero(coverage)),
+        "coverage_percent": float(100.0 * np.mean(coverage)),
+        "zero_vertices_percent": float(100.0 * np.mean(~coverage)),
+        "valid_tsnr_vertices": int(values.size),
+        "median_tsnr": float(np.median(values)),
+        "mean_tsnr": float(np.mean(values)),
+        "nonfinite_values": nonfinite_count,
+    }
+    return metrics, tsnr
+
+
+def _plot_surface_tsnr(
+    tsnr: Mapping[str, np.ndarray],
+    meshes: Mapping[str, Path],
+    sulc: Mapping[str, Path],
+    path: Path,
+) -> Path:
+    from matplotlib.cm import ScalarMappable
+    from matplotlib.colors import Normalize
+    from nilearn.plotting import plot_surf_stat_map
+
+    pooled = np.concatenate(
+        [values[np.isfinite(values) & (values > 0)] for values in tsnr.values()]
+    )
+    if not pooled.size:
+        raise ValueError("surface tSNR maps contain no positive finite values")
+    vmax = max(float(np.percentile(pooled, 98)), np.finfo(np.float32).eps)
+    figure = plt.figure(figsize=(11, 6.8), constrained_layout=True)
+    axes = []
+    for index, (hemi, view) in enumerate(
+        (("lh", "lateral"), ("lh", "medial"), ("rh", "lateral"), ("rh", "medial")),
+        start=1,
+    ):
+        axis = figure.add_subplot(2, 2, index, projection="3d")
+        axes.append(axis)
+        plot_surf_stat_map(
+            surf_mesh=str(meshes[hemi]),
+            stat_map=np.nan_to_num(tsnr[hemi], nan=0.0),
+            bg_map=str(sulc[hemi]),
+            hemi="left" if hemi == "lh" else "right",
+            view=view,
+            cmap="viridis",
+            colorbar=False,
+            darkness=None,
+            symmetric_cbar=False,
+            vmin=0,
+            vmax=vmax,
+            axes=axis,
+            figure=figure,
+        )
+        for collection in axis.collections:
+            collection.set_rasterized(True)
+        axis.set_title(f"{hemi.upper()} {view}", fontsize=10)
+    figure.colorbar(
+        ScalarMappable(norm=Normalize(vmin=0, vmax=vmax), cmap="viridis"),
+        ax=axes,
+        shrink=0.62,
+        label="Temporal SNR",
+    )
+    return _save_figure(figure, path)
+
+
 def compute_framewise_displacement(
     motion_parameters: Path,
     *,
@@ -644,11 +921,19 @@ def _reportlet_html(reportlet: Reportlet) -> str:
         if reportlet.warning
         else ""
     )
-    visual = (
-        f"<div class='visual'>{_inline_svg(reportlet.path)}</div>"
-        if reportlet.path and reportlet.path.is_file()
-        else ""
-    )
+    visual = ""
+    if reportlet.path and reportlet.path.is_file():
+        if reportlet.alternate_path and reportlet.alternate_path.is_file():
+            visual = (
+                "<div class='visual comparison' "
+                "title='Hover to flicker between images'>"
+                f"<div class='comparison-layer'>{_inline_svg(reportlet.path)}</div>"
+                "<div class='comparison-layer comparison-foreground'>"
+                f"{_inline_svg(reportlet.alternate_path)}</div>"
+                "</div>"
+            )
+        else:
+            visual = f"<div class='visual'>{_inline_svg(reportlet.path)}</div>"
     return (
         "<article class='reportlet'>"
         f"<h3>{html.escape(reportlet.title)}</h3>"
@@ -678,6 +963,8 @@ def _render_html(
         values = run_metrics.get(run, {})
         motion = values.get("motion", {})
         temporal = values.get("temporal", {})
+        distortion = values.get("voxel_shift", {})
+        surface = values.get("surface_temporal", {})
         overview.append(
             "<div class='metric-group'>"
             f"<h3>Run {html.escape(run)}</h3>"
@@ -688,6 +975,9 @@ def _render_html(
             f"<div><dt>Median tSNR</dt><dd>{_metric(temporal.get('median_tsnr'))}</dd></div>"
             f"<div><dt>Median DVARS</dt><dd>{_metric(temporal.get('median_dvars'))}</dd></div>"
             f"<div><dt>Non-finite values</dt><dd>{_metric(temporal.get('nonfinite_values'), 0)}</dd></div>"
+            f"<div><dt>P95 |voxel shift|</dt><dd>{_metric(distortion.get('p95_absolute_voxel_shift'))} vox</dd></div>"
+            f"<div><dt>Surface tSNR</dt><dd>{_metric(surface.get('median_tsnr'))}</dd></div>"
+            f"<div><dt>Surface coverage</dt><dd>{_metric(surface.get('coverage_percent'))}%</dd></div>"
             "</dl></div>"
         )
 
@@ -739,6 +1029,11 @@ dl{{margin:0}} dl div{{display:flex;justify-content:space-between;gap:1rem;paddi
 .reportlet{{padding:0 0 1.8rem;margin:0 0 1.8rem;border-bottom:1px solid var(--line)}} .reportlet:last-child{{border-bottom:0;margin-bottom:0}}
 .reportlet h3{{margin:0 0 .35rem;font-size:1.08rem}} .reportlet p{{margin:.25rem 0 .8rem;color:var(--muted)}}
 .visual{{border:1px solid var(--line);padding:.5rem;background:#fff;overflow-x:auto}} .visual svg{{display:block;width:100%;height:auto;max-height:780px}}
+.comparison{{position:relative;overflow:hidden}} .comparison-layer{{width:100%}}
+.comparison-layer svg{{max-height:none}} .comparison-foreground{{position:absolute;inset:.5rem}}
+@keyframes flickerAnimation{{0%{{opacity:1}}100%{{opacity:0}}}}
+.comparison-foreground{{animation:1s ease-in-out 0s alternate none infinite paused flickerAnimation}}
+.comparison:hover .comparison-foreground{{animation-play-state:running}}
 .warning{{color:var(--bad)!important;background:#fff1f0;border-left:3px solid var(--bad);padding:.65rem .8rem}}
 .inputs{{margin-top:.7rem;color:var(--muted)}} .inputs ul{{overflow-wrap:anywhere}} code{{font-size:.86em}}
 table{{border-collapse:collapse;width:100%}} th,td{{text-align:left;border-bottom:1px solid var(--line);padding:.58rem .65rem;vertical-align:top}} th{{background:var(--soft)}}
@@ -826,6 +1121,58 @@ def _safe_reportlet(
     return path
 
 
+def _safe_comparison_reportlet(
+    reportlets: List[Reportlet],
+    warnings: List[str],
+    *,
+    section: str,
+    title: str,
+    description: str,
+    inputs: Sequence[Path],
+    build: Callable[[], Tuple[Path, Path]],
+) -> Optional[Tuple[Path, Path]]:
+    missing = [path for path in inputs if not path.is_file()]
+    if missing:
+        message = "Missing input: " + ", ".join(str(path) for path in missing)
+        warnings.append(f"{section} / {title}: {message}")
+        reportlets.append(
+            Reportlet(
+                section=section,
+                title=title,
+                description=description,
+                warning=message,
+                inputs=tuple(inputs),
+            )
+        )
+        return None
+    try:
+        reference_path, moving_path = build()
+    except Exception as error:
+        message = f"{type(error).__name__}: {error}"
+        warnings.append(f"{section} / {title}: {message}")
+        reportlets.append(
+            Reportlet(
+                section=section,
+                title=title,
+                description=description,
+                warning=message,
+                inputs=tuple(inputs),
+            )
+        )
+        return None
+    reportlets.append(
+        Reportlet(
+            section=section,
+            title=title,
+            description=description,
+            path=reference_path,
+            alternate_path=moving_path,
+            inputs=tuple(inputs),
+        )
+    )
+    return reference_path, moving_path
+
+
 def write_preprocessing_qc_report(
     config: Any,
     *,
@@ -890,6 +1237,24 @@ def write_preprocessing_qc_report(
     wm_mask = anatomy_dir / "T1_wmseg.nii.gz"
     fmap_magnitude = fieldmap_dir / "fmap_mag_brain.nii.gz"
     fmap_rads = fieldmap_dir / "fmap_rads.nii.gz"
+    subjects_dir = Path(data["freesurfer"]["subjects_dir"])
+    recon_name = str(data["freesurfer"]["subject_mapping"].get(subject, subject))
+    recon_dir = subjects_dir / recon_name
+    fs_brainmask = recon_dir / "mri" / "brainmask.mgz"
+    fs_ribbon = recon_dir / "mri" / "ribbon.mgz"
+    surface_space = str(data["surface"]["space"])
+    surface_template = subjects_dir / surface_space
+    surface_meshes = {
+        hemi: surface_template / "surf" / f"{hemi}.inflated"
+        for hemi in ("lh", "rh")
+    }
+    surface_sulc = {
+        hemi: surface_template / "surf" / f"{hemi}.sulc"
+        for hemi in ("lh", "rh")
+    }
+    surface_root = (
+        Path(outputs["surface_dir"]) / "functional" / subject / session
+    )
 
     path = _safe_reportlet(
         reportlets,
@@ -934,6 +1299,45 @@ def write_preprocessing_qc_report(
     )
     if path:
         generated_paths.append(path)
+
+    def build_freesurfer_reconstruction() -> Path:
+        brainmask = _canonical_volume(fs_brainmask)
+        ribbon = _canonical_volume(fs_ribbon)
+        if brainmask.shape != ribbon.shape:
+            raise ValueError(
+                f"brainmask grid {brainmask.shape} does not match ribbon grid "
+                f"{ribbon.shape}"
+            )
+        ribbon_labels = np.rint(ribbon).astype(np.int16) % 39
+        white = ribbon_labels == 2
+        pial = ribbon_labels >= 2
+        return _plot_registration_mosaic(
+            brainmask,
+            reportlet_dir / "anat-freesurfer-ribbon.svg",
+            cuts=_cut_indices(brainmask),
+            contours=(
+                ("White surface", white, "#0000ff"),
+                ("Pial surface", pial, "#ff0000"),
+            ),
+        )
+
+    path = _safe_reportlet(
+        reportlets,
+        warnings,
+        section="Anatomical preprocessing",
+        title="FreeSurfer surface reconstruction",
+        description=(
+            "FreeSurfer white (blue) and pial (red) boundaries are overlaid "
+            "on brainmask.mgz using seven cuts in each orientation, following "
+            "the NiReports ribbon convention. Inspect boundary placement, "
+            "especially near dura, orbitofrontal cortex, and temporal poles."
+        ),
+        inputs=(fs_brainmask, fs_ribbon),
+        build=build_freesurfer_reconstruction,
+    )
+    if path:
+        generated_paths.append(path)
+
     path = _safe_reportlet(
         reportlets,
         warnings,
@@ -971,18 +1375,29 @@ def write_preprocessing_qc_report(
         stc = run_dir / "f_skip_stc.nii.gz"
         motion_corrected = run_dir / "f_skip_stc_mc.nii.gz"
         motion_parameters = run_dir / "f_skip_stc_mc.nii.gz.par"
-        pre_sdc = run_dir / "f_skip_stc_mc_fm_epi_reg_1vol.nii.gz"
-        post_sdc = run_dir / "f_skip_stc_mc_fm_1vol.nii.gz"
+        native_reference = run_dir / "f_skip_stc_mc.nii.gz_mean_reg.nii.gz"
+        voxel_shift = (
+            run_dir / "f_skip_stc_mc_fm_fieldmaprads2epi_shift.nii.gz"
+        )
+        registered_reference = run_dir / "f_skip_stc_mc_fm_1vol.nii.gz"
         warped = run_dir / "f_skip_stc_mc_fm.nii.gz"
         downsampled = run_dir / "f_downsampled.nii.gz"
+        surface_functional = {
+            hemi: surface_root / f"run-{run}" / f"{hemi}.func.fs5.nii.gz"
+            for hemi in ("lh", "rh")
+        }
         run_payload: Dict[str, Any] = {
             "inputs": {
                 "raw_bold": str(raw),
                 "slice_timing_corrected": str(stc),
                 "motion_corrected": str(motion_corrected),
-                "pre_sdc_reference": str(pre_sdc),
-                "post_sdc_reference": str(post_sdc),
+                "native_epi_reference": str(native_reference),
+                "voxel_shift_map": str(voxel_shift),
+                "registered_epi_reference": str(registered_reference),
                 "final_bold": str(downsampled),
+                "surface_bold": {
+                    hemi: str(path) for hemi, path in surface_functional.items()
+                },
             }
         }
         payload["runs"][run] = run_payload
@@ -1118,29 +1533,80 @@ def write_preprocessing_qc_report(
         if path:
             generated_paths.append(path)
 
+        def build_voxel_shift() -> Path:
+            epi_data, shift_data = _canonical_pair(
+                native_reference, voxel_shift
+            )
+            run_payload["voxel_shift"] = {
+                **_nifti_info(voxel_shift),
+                **_voxel_shift_metrics(epi_data, shift_data),
+            }
+            return _plot_voxel_shift_mosaic(
+                epi_data,
+                shift_data,
+                reportlet_dir / f"run-{run}-voxel-shift.svg",
+            )
+
         path = _safe_reportlet(
             reportlets,
             warnings,
             section=section,
-            title="Distortion correction and EPI-to-T1 registration",
+            title="Susceptibility distortion field",
             description=(
-                "The EPI reference immediately before and after the fieldmap "
-                "correction/registration result is shown in T1 space. Inspect "
-                "frontal and temporal regions, brain boundaries, and left-right "
-                "orientation."
+                "The epi_reg voxel-shift map is overlaid on the native mean EPI "
+                "using seven cuts in each orientation. Values are displacements "
+                "along the phase-encoding direction in voxels; inspect coverage, "
+                "sign, and focal extreme shifts."
             ),
-            inputs=(t1, pre_sdc, post_sdc),
-            build=lambda t1=t1, pre_sdc=pre_sdc, post_sdc=post_sdc, run=run: (
-                _plot_registration(
-                    _canonical_volume(t1),
-                    _canonical_volume(pre_sdc),
-                    _canonical_volume(post_sdc),
-                    reportlet_dir / f"run-{run}-sdc-registration.svg",
-                )
-            ),
+            inputs=(native_reference, voxel_shift),
+            build=build_voxel_shift,
         )
         if path:
             generated_paths.append(path)
+
+        def build_bold_to_t1_registration() -> Tuple[Path, Path]:
+            t1_data, epi_data = _canonical_pair(
+                t1_brain, registered_reference
+            )
+            wm_data = _canonical_volume(wm_mask)
+            if wm_data.shape != t1_data.shape:
+                raise ValueError(
+                    f"white-matter grid {wm_data.shape} does not match T1 grid "
+                    f"{t1_data.shape}"
+                )
+            cuts = _cut_indices(t1_data)
+            contours = (("White matter", wm_data > 0.5, "#0000ff"),)
+            return (
+                _plot_registration_mosaic(
+                    t1_data,
+                    reportlet_dir / f"run-{run}-bold-to-t1-fixed.svg",
+                    cuts=cuts,
+                    contours=contours,
+                ),
+                _plot_registration_mosaic(
+                    epi_data,
+                    reportlet_dir / f"run-{run}-bold-to-t1-moving.svg",
+                    cuts=cuts,
+                    contours=contours,
+                ),
+            )
+
+        comparison_paths = _safe_comparison_reportlet(
+            reportlets,
+            warnings,
+            section=section,
+            title="BOLD-to-T1 registration",
+            description=(
+                "The distortion-corrected EPI reference and brain-extracted T1 "
+                "share 21 matched cuts and independently estimated brightness. "
+                "Hover over the mosaic for the NiReports-style one-second "
+                "flicker; the blue contour is the T1 white-matter boundary."
+            ),
+            inputs=(t1_brain, wm_mask, registered_reference),
+            build=build_bold_to_t1_registration,
+        )
+        if comparison_paths:
+            generated_paths.extend(comparison_paths)
 
         path = _safe_reportlet(
             reportlets,
@@ -1234,6 +1700,81 @@ def write_preprocessing_qc_report(
                     inputs=(downsampled,),
                 )
             )
+
+        surface_expected = data["glm"]["mode"] == "surface_first"
+        if surface_expected or any(
+            path.is_file() for path in surface_functional.values()
+        ):
+
+            def build_surface_temporal() -> Path:
+                hemisphere_metrics: Dict[str, Any] = {}
+                surface_tsnr: Dict[str, np.ndarray] = {}
+                for hemi in ("lh", "rh"):
+                    metrics, values = _surface_temporal_metrics(
+                        surface_functional[hemi]
+                    )
+                    hemisphere_metrics[hemi] = metrics
+                    surface_tsnr[hemi] = values
+                pooled = np.concatenate(
+                    [
+                        values[np.isfinite(values)]
+                        for values in surface_tsnr.values()
+                    ]
+                )
+                total_vertices = sum(
+                    int(metrics["n_vertices"])
+                    for metrics in hemisphere_metrics.values()
+                )
+                covered_vertices = sum(
+                    int(metrics["covered_vertices"])
+                    for metrics in hemisphere_metrics.values()
+                )
+                run_payload["surface_temporal"] = {
+                    "space": surface_space,
+                    "hemispheres": hemisphere_metrics,
+                    "n_vertices": total_vertices,
+                    "covered_vertices": covered_vertices,
+                    "coverage_percent": float(
+                        100.0 * covered_vertices / total_vertices
+                    ),
+                    "valid_tsnr_vertices": int(pooled.size),
+                    "median_tsnr": float(np.median(pooled)),
+                    "mean_tsnr": float(np.mean(pooled)),
+                    "nonfinite_values": sum(
+                        int(metrics["nonfinite_values"])
+                        for metrics in hemisphere_metrics.values()
+                    ),
+                }
+                return _plot_surface_tsnr(
+                    surface_tsnr,
+                    surface_meshes,
+                    surface_sulc,
+                    reportlet_dir / f"run-{run}-surface-tsnr.svg",
+                )
+
+            path = _safe_reportlet(
+                reportlets,
+                warnings,
+                section=section,
+                title=f"Projected surface tSNR ({surface_space})",
+                description=(
+                    "Temporal SNR from the actual left/right projected BOLD "
+                    "series is shown on inflated lateral and medial surfaces. "
+                    "Coverage and zero-vertex fractions are recorded per "
+                    "hemisphere in preprocessing_visual_qc.json."
+                ),
+                inputs=(
+                    surface_functional["lh"],
+                    surface_functional["rh"],
+                    surface_meshes["lh"],
+                    surface_meshes["rh"],
+                    surface_sulc["lh"],
+                    surface_sulc["rh"],
+                ),
+                build=build_surface_temporal,
+            )
+            if path:
+                generated_paths.append(path)
 
     metrics_path = _write_json(
         qc_dir / "preprocessing_visual_qc.json", payload
