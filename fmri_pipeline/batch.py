@@ -28,6 +28,8 @@ from .protocol import (
     PROTOCOL_REGISTRATION_SESSION,
 )
 
+SESSION_AUXILIARY_DIRS = {"Session_design"}
+
 
 @dataclass(frozen=True)
 class SessionCandidate:
@@ -50,7 +52,11 @@ def discover_session_directories(data_root: Path) -> List[Path]:
     sessions = sorted(
         path.resolve()
         for path in root.iterdir()
-        if path.is_dir() and not path.name.startswith(".")
+        if (
+            path.is_dir()
+            and not path.name.startswith(".")
+            and path.name not in SESSION_AUXILIARY_DIRS
+        )
     )
     if not sessions:
         raise ValueError(f"batch data root contains no session directories: {root}")

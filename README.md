@@ -2,12 +2,12 @@
 
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
-[![Tested with FreeSurfer 6.0.0](https://img.shields.io/badge/tested-FreeSurfer%206.0.0-green.svg)](https://surfer.nmr.mgh.harvard.edu/)
-[![Tested with FSL 6.0.5](https://img.shields.io/badge/tested-FSL%206.0.5-orange.svg)](https://fsl.fmrib.ox.ac.uk/fsl/)
+[![FreeSurfer 6.0.0](https://img.shields.io/badge/FreeSurfer%206.0.0-green.svg)](https://surfer.nmr.mgh.harvard.edu/)
+[![FSL 6.0.5](https://img.shields.io/badge/FSL%206.0.5-orange.svg)](https://fsl.fmrib.ox.ac.uk/fsl/)
 
 面向多 session 视觉任务 fMRI 的配置驱动自动化流水线。它从 DICOM 开始，完成
 BIDS 转换与审计、功能预处理、surface 投影、左右半球 GLMsingle、beta 平滑与拼接，
-最终输出 fsaverage5 空间中的 masked single-trial beta 和 trial metadata。
+最终输出 fsaverage5 空间中的 masked single-trial beta。
 
 > [!IMPORTANT]
 > 当前版本为 `0.1.0` 研究软件。流程执行成功只表示计算阶段和程序化验证通过，
@@ -26,7 +26,6 @@ BIDS 转换与审计、功能预处理、surface 投影、左右半球 GLMsingle
 - [输出与 QC](#输出与-qc)
 - [状态与恢复](#状态与恢复)
 - [高级用法](#高级用法)
-- [数据安全](#数据安全)
 - [开发与贡献](#开发与贡献)
 - [许可证](#许可证)
 
@@ -56,7 +55,7 @@ JSON 和 HTML。`run-glm-sessions` 默认直接运行到该 stage，不需要再
 - **多 session 编排**：自动确定 session 顺序，复用 subject 级 anatomy 与
   registration，并保持每个 session 的运行状态相互独立。
 - **分阶段质量控制**：在 BIDS、功能预处理、设计矩阵、surface 输入、GLM 和 beta
-  输出处设置验证门，输入冲突会在下游计算前终止。
+  输出处设置验证关卡，输入冲突会在下游计算前终止。
 - **可靠断点恢复**：SQLite 状态、输入输出指纹和结构化命令日志共同决定阶段能否
   复用；未变化的已完成阶段会自动跳过。
 - **可控并行**：功能 run 通过 `max_parallel_runs` 有界并行，并要求不超过
@@ -68,7 +67,7 @@ JSON 和 HTML。`run-glm-sessions` 默认直接运行到该 stage，不需要再
 
 当前自动化流程面向满足以下协议的数据。规划前应确认数据与这些约束一致：
 
-| 项目 | 要求 |
+| 数据 | 要求 |
 |---|---|
 | Batch 范围 | 一个 batch 对应一个 subject，可包含一个或多个 session |
 | Session 排序 | 根据 DICOM acquisition time 排序并分配 `ses-01...ses-NN` |
@@ -118,14 +117,17 @@ python -m pip install -e '.[glm,dev]'
 
 以下工具不会由 pip 安装，运行前必须可以从当前环境调用：
 
-| 工具 | 要求或已验证版本 | 用途 |
+| 工具 | 要求或版本 | 用途 |
 |---|---|---|
 | Python | `>=3.9` | CLI、配置验证和 Python stages |
-| dcm2niix / dcm2bids | 可执行文件在 `PATH` | DICOM 发现与 BIDS 转换 |
+| dcm2niix |  `v1.0.20250505` | DICOM 检查与转换后端 |
+| dcm2bids |  `3.2.0` | BIDS 转换与组织 |
 | BIDS Validator | `1.15.0` | BIDS 数据集验证 |
-| FSL | 已验证 `6.0.5` | BET、FAST、场图、运动和畸变校正 |
-| FreeSurfer | 已验证 `6.0.0` | recon-all、bbregister、surface 投影与平滑 |
+| FSL |  `6.0.5` | BET、FAST、场图、运动和畸变校正 |
+| FreeSurfer |  `6.0.0` | recon-all、bbregister、surface 投影与平滑 |
 | GLMsingle | 由 `glm` extra 安装 | single-trial beta 估计 |
+
+`dcm2niix` 和 `dcm2bids` 必须可由运行时 `PATH` 解析。
 
 `plan` 和 `plan-batch` 在规划时读取 `FSLDIR`、`FREESURFER_HOME` 和
 `SUBJECTS_DIR`；未设置时分别使用 `/usr/local/fsl`、`/usr/local/freesurfer` 和
@@ -143,11 +145,11 @@ config 重建工具环境和 PATH 前缀，不会被 shell 中后来修改的同
 
 | 信息 | 说明 |
 |---|---|
-| DICOM session 根目录 | 每个一级子目录必须对应一次扫描 session；不要混入设计文件或其他辅助目录 |
+| 被试源数据目录 | 一级子目录对应扫描 session；固定辅助目录 `Session_design/` 不参与 DICOM 发现 |
 | BIDS subject | 例如 `sub-05` |
 | Subject 工作目录 | 保存 batch、session 配置、BIDS、预处理、GLM、surface、masked beta、日志与 QC |
 | FreeSurfer subject | 默认使用 `$SUBJECTS_DIR` 中已有的重建，例如 `sub05` |
-| Session 设计矩阵 | 预处理前可以不提供；进入 `validate_design` 及后续 GLM stages 前，每个 session 必须提供一个 `.npy` 文件 |
+| Session 设计矩阵 | 位于 `<SUBJECT_SOURCE_DIR>/Session_design/<session>_design.npy`；预处理前可暂不提供 |
 | Run 选择 | 确认需要排除的练习、localizer、中断或质量不合格 run |
 | Slice timing 来源 | 默认读取逐 run BIDS metadata；也可以提供研究协议指定的固定文件 |
 | Trial 选择规则 | 默认不删除 trial；需要过滤时显式配置 |
@@ -176,26 +178,23 @@ metadata 完整时，扫描和预处理参数由流程推导或验证；提供�
 
 缺失、歧义或冲突不会被静默忽略，配置确认或对应验证阶段会失败。
 
-### 设计文件命名
+### 设计矩阵约定
 
-`--design-root` 会递归查找以下形式，其中 `XX` 是两位 session 编号：
+设计矩阵固定放在被试源数据目录的 `Session_design/` 中：
 
 ```text
-<subject>_<session>.npy
-<subject>_<session>_design.npy
-<session>.npy
-<session>_design.npy
-session-XX.npy
-session-XX_design.npy
-session_XX.npy
-session_XX_design.npy
-XX.npy
-XX_design.npy
+<SUBJECT_SOURCE_DIR>/
+├── <DICOM_SESSION_1>/
+├── <DICOM_SESSION_2>/
+└── Session_design/
+    ├── ses-01_design.npy
+    ├── ses-02_design.npy
+    └── ...
 ```
 
-例如 `sub-05_ses-04_design.npy`、`session-04_design.npy` 和
-`04_design.npy` 都可以匹配 `sub-05/ses-04`。同一 session 匹配到多个文件时会报告
-歧义，必须先保留唯一候选。
+文件名统一为 `<session>_design.npy`，其中 `<session>` 是流程按采集时间分配的
+`ses-XX`。规划和后续关联均传入
+`--design-root <SUBJECT_SOURCE_DIR>/Session_design`；每个 session 应只有一个匹配文件。
 
 ## 快速开始
 
@@ -206,8 +205,8 @@ XX_design.npy
 
 ```bash
 fmri-agent plan-batch \
-  --data-root <SUBJECT_DICOM_SESSIONS> \
-  --design-root <DESIGN_ROOT> \
+  --data-root <SUBJECT_SOURCE_DIR> \
+  --design-root <SUBJECT_SOURCE_DIR>/Session_design \
   --workdir <SUBJECT_WORKDIR> \
   --subject sub-05 \
   --dataset-id visual-study \
@@ -250,7 +249,7 @@ fmri-agent confirm-batch \
 
 未确认的 batch 不能运行。
 
-### 3. 执行到功能预处理 QC 门
+### 3. 执行到功能预处理 QC
 
 ```bash
 fmri-agent run-batch \
@@ -258,12 +257,8 @@ fmri-agent run-batch \
   --stage preprocess_func
 ```
 
-该命令会从首个阶段开始，依次完成 BIDS 转换与验证、DICOM/BIDS 审计、T1 和场图
-处理、FreeSurfer 准备以及功能预处理。完成后应检查：
-
-- `bids_validation.json`
-- `dicom_bids_audit.json`
-- `preprocess_func_execution.json`
+该命令依次完成 BIDS、T1、场图、FreeSurfer 准备和功能预处理。完成后检查
+`bids_validation.json`、`dicom_bids_audit.json` 和 `preprocess_func_execution.json`。
 
 已有预处理输出时，可在不重跑预处理或 GLM 的情况下生成视觉报告：
 
@@ -273,12 +268,10 @@ fmri-agent build-qc-report \
   --run-id sub-05-ses-03
 ```
 
-使用 `--runs 01 02` 可以只重建配置中指定 run 的报告。
-`build-qc-report` 会从现有产物重建同一组 canonical QC 文件并覆盖旧报告，
-但不会执行 pipeline stage，也不会修改 `state.sqlite` 中的任务状态。
+`build-qc-report` 可用 `--runs 01 02` 限定 runs；它覆盖旧报告，但不执行 stage 或修改
+`state.sqlite`。
 
-生成后检查 `preprocessing_visual_qc.json`，并在 `qc_report.html` 中逐项查看各 run
-的运动、时序、畸变校正和配准结果。
+生成后在 `qc/qc_report.html` 中审核运动、时序、畸变校正和配准结果。
 
 ### 4. 执行到 masked beta 和最终 QC
 
@@ -292,40 +285,12 @@ fmri-agent run-glm-sessions \
   --sessions 01,02,03
 ```
 
-该命令会对 `--sessions` 中的值去重，再按 `batch.yaml` 的完整 session 顺序执行；
-输入文本顺序不会改变执行顺序。执行前，它先预检从 `ses-01` 到最大 requested
-session 的 batch 前缀，读取各 session 的实际预处理 runs、设计与 NIfTI 对齐结果以及
-trial 过滤规则，再一次性固定所有 stimulus offsets。未被请求的前缀 session 只贡献
-保留 trial 数，不会执行其 GLM。
+命令按 `batch.yaml` 的 session 顺序运行，并预检从 `ses-01` 到最大目标 session 的
+完整前缀，以固定全局 stimulus offsets。未请求的前序 session 不运行 GLM，但其保留
+trial 数仍计入 metadata；缺少前缀设计或预处理结果会在执行前失败。
 
-例如只请求 `ses-03`，仍会把 `ses-01` 和 `ses-02` 的保留 trial 数计入前缀；因此
-一次运行 `01,02,03` 与分三次运行得到相同的 `ses-03` metadata 索引。缺少任一前缀
-session 的设计或预处理结果会在执行前明确失败，但不要求最大 requested session 之后的
-session 已就绪。offset plan 在执行前即固定；使用 `--continue-on-error` 时，前面某个
-requested session 失败也不会移动后续 session 的预定 offset。
-
-预检通过后，命令依次完成设计验证、surface 投影、双侧 GLMsingle、beta 平滑与拼接、
-`nsdgeneral` masking，并直接执行最终 `qc_report` stage。
-
-最终文件位于每个 session 配置的 `outputs.masked_beta_dir`：
-
-```text
-<MASKED_BETA_DIR>/full/<SUBJECT>/fsaverage5/sessionXX_betas.npy
-<MASKED_BETA_DIR>/full/<SUBJECT>/fsaverage5/sessionXX_metadata.npy
-```
-
-报告输出包括：
-
-```text
-qc/
-├── preprocessing_visual_qc.json
-├── qc_summary.json
-├── qc_report.html
-└── reportlets/<SUBJECT>/<SESSION>/*.svg
-```
-
-`qc_report.html` 内联全部 SVG，不依赖网络、服务端或旁路静态资源。独立 SVG 用于
-定位单项问题和保留审计产物。
+预检通过后依次完成设计验证、surface 投影、双侧 GLMsingle、beta 平滑、masking 和
+最终 QC。产物位置与报告内容见“输出与 QC”。
 
 ## 配置与执行
 
@@ -366,89 +331,17 @@ slicetimer
 `ses-01/run-01` 负责创建 subject 级 bbregister 结果。后续 session 找不到该共享
 registration 时会停止，不会自动创建另一套 registration。
 
-run 级并发由以下配置控制：
-
-```yaml
-preprocessing:
-  max_parallel_runs: 6
-
-execution:
-  runner: local
-  fsl_dir: /usr/local/fsl
-  freesurfer_home: /usr/local/freesurfer
-  max_cpus: 6
-  max_memory_gb: 64
-  overwrite: false
-
-freesurfer:
-  subjects_dir: /usr/local/freesurfer/subjects
-```
-
-`max_parallel_runs` 必须是正整数，且不能超过 `execution.max_cpus`。各 worker 只写自己
-的 `run-XX` 目录和命令日志，所有 selected runs 完成并通过产物校验后，主进程才会
-更新阶段状态。`max_memory_gb` 会被验证为正数并记录在 GLM 输入报告中，但当前不会
-阻止进程超过该值；应使用作业调度器或容器限制实施硬内存上限。
-
-工具路径来自 resolved config。旧配置省略两个 `execution` 路径字段时仍采用上述历史
-默认值；新规划会把规划时的环境值显式写入配置。
-
-### Slice timing
-
-默认从每个 run 的 BOLD JSON 读取 `SliceTiming`，除以 TR 后生成 FSL 使用的 fraction
-文件：
-
-```yaml
-preprocessing:
-  slice_timing:
-    mode: from_bids
-```
-
-如果研究协议提供所有 run 共享的 fraction 文件，可以使用：
-
-```yaml
-preprocessing:
-  slice_timing:
-    mode: fixed_file
-    path: /path/to/slice_timing_fraction.txt
-```
-
-也可以在规划时传入：
-
-```bash
-fmri-agent plan-batch \
-  ... \
-  --slice-timing-file /path/to/slice_timing_fraction.txt
-```
-
-两种模式都会在每个 `run-XX` 目录生成 `slice_timing_fraction.txt`，并传给
-`slicetimer --tcustom`。判断来源时应查看 `pipeline.yaml`，不能仅根据输出文件名判断。
-同一研究批次应使用经过审核的一致策略。
+run 级并发由 `preprocessing.max_parallel_runs` 控制，且不得超过
+`execution.max_cpus`。`max_memory_gb` 只记录资源预算；硬内存限制应由调度器或容器
+实施。工具路径来自 resolved config，新规划会把规划时的环境值写入配置。
 
 ### 设计矩阵与 trial
 
-规划阶段提供设计矩阵时，流程会推导：
+提供设计矩阵后，流程会推导 `selected_run_indices`、`stimuli_per_run` 和
+`drop_last_trs`；事件数不使用固定示例值。
 
-```yaml
-glm:
-  mode: surface_first
-  stimdur: 3.0
-  drop_last_trs: 0
-  design:
-    provider: external_npy
-    selected_run_indices: [0, 1, 2]
-
-beta_extraction:
-  stimuli_per_run: 63
-  remove_every_n: null
-  start_stim_idx: 0
-```
-
-示例值 `63` 不是固定要求。`stimuli_per_run` 来自实际设计矩阵中每个 selected run 的
-事件数；`drop_last_trs` 来自 BOLD volume 数减去设计矩阵行数。
-
-`remove_every_n: null` 表示保留全部 trial。只有范式明确包含需要周期性排除的 trial
-时，才将它设置为正整数。过滤后 trial 数、beta trial 维度和 metadata 索引必须完全
-一致，不一致会导致 `mask_betas` 失败。
+`remove_every_n: null` 表示保留全部 trial，仅在范式明确要求周期性排除时改为正整数。
+过滤后的 trial 数、beta trial 维度和 metadata 索引必须一致。
 
 ### Surface GLM 与 beta
 
@@ -606,7 +499,10 @@ fmri-agent status \
 
 ### 断点恢复
 
-普通中断恢复应保持原目标，让状态和签名自动复用已经完成的 stages：
+普通 batch 中断后，重新运行原 `run-batch` 或 `run-glm-sessions` 命令。状态、签名和
+`execution.overwrite: false` 会复用完整产物；GLM 命令也会重建相同的全局 offset plan。
+
+standalone session 可按原目标续跑：
 
 ```bash
 fmri-agent resume \
@@ -615,85 +511,30 @@ fmri-agent resume \
   --run-id sub-05-ses-03
 ```
 
-普通续跑不要添加 `--from-stage`。如果 `run-glm-sessions` 中断，应重新运行同一条
-`run-glm-sessions` 命令；它会重建相同的 batch 全局 offset plan，并通过状态和签名
-复用已经完成的工作。
-
-保持以下配置可让完整产物被复用：
-
-```yaml
-execution:
-  overwrite: false
-```
-
-对于不属于 multi-session batch 的 standalone session，预处理已完成后可以显式从设计
-验证进入 GLM：
-
-```bash
-fmri-agent resume \
-  --config <SESSION_WORKDIR>/pipeline.yaml \
-  --from-stage validate_design \
-  --stage qc_report \
-  --auto-runs \
-  --run-id sub-05-ses-01
-```
-
-multi-session batch 不使用这条直接命令，应使用 `run-glm-sessions` 计算 batch 全局
-offset。
-
-`--from-stage validate_design` 表示显式设置依赖链边界，并且执行链包含
-`validate_design`；它不表示“从该 stage 之后继续”。相同边界和签名的结果仍可复用；
-需要重建某个 stage 时再使用 `--force <STAGE>`。
-
-`--force <STAGE>` 会明确使对应阶段重新执行。普通续跑不应随意使用 `--force`，否则
-可能重复计算已经完成的 run。
+普通续跑不要添加 `--from-stage` 或 `--force`。前者显式改变依赖链边界，后者强制重建
+指定 stage，只应在诊断后用于定向修复。multi-session GLM 始终使用
+`run-glm-sessions`，以保持 batch 全局 offset。
 
 如果 SQLite 显示 `running`，但主进程和子进程都不存在，应先检查最后一条命令日志和
 部分产物。零字节或未通过阶段校验的输出不会作为完整结果复用。
 
 ### 长任务运行
 
-服务器上建议使用作业调度器或 `tmux`：
-
-```bash
-tmux new-session -s fmri-subject
-# 在 tmux 中执行 fmri-agent run-batch、run 或 resume
-# 按 Ctrl-b d 分离
-tmux attach-session -t fmri-subject
-```
-
-单个高分辨率 run 的内存和磁盘需求取决于 volume 数、插值空间和工具版本。批量运行前
-应先用一个完整 session 测量峰值资源，再设置并发数。
+服务器长任务应使用作业调度器或 `tmux`。批量运行前先用一个完整 session 测量内存、
+磁盘和耗时，再设置并发数。
 
 ## 高级用法
 
 ### 延后关联设计矩阵
 
-设计尚未准备好时，可以省略 `plan-batch --design-root`，先运行到功能预处理：
-
-```bash
-fmri-agent plan-batch \
-  --data-root <SUBJECT_DICOM_SESSIONS> \
-  --workdir <SUBJECT_WORKDIR> \
-  --subject sub-05 \
-  --freesurfer-subject sub05 \
-  --anatomy-session ses-01
-
-fmri-agent confirm-batch \
-  --batch <SUBJECT_WORKDIR>/batch.yaml \
-  --reviewer <REVIEWER>
-
-fmri-agent run-batch \
-  --batch <SUBJECT_WORKDIR>/batch.yaml \
-  --stage preprocess_func
-```
-
-设计文件准备好后执行：
+设计尚未准备好时，在“快速开始”的 `plan-batch` 中省略
+`--design-root <SUBJECT_SOURCE_DIR>/Session_design`，确认 batch 后先运行到功能预处理。
+设计准备好后执行：
 
 ```bash
 fmri-agent attach-design \
   --batch <SUBJECT_WORKDIR>/batch.yaml \
-  --design-root <DESIGN_ROOT>
+  --design-root <SUBJECT_SOURCE_DIR>/Session_design
 
 fmri-agent run-batch \
   --batch <SUBJECT_WORKDIR>/batch.yaml \
@@ -707,24 +548,11 @@ fmri-agent run-glm-sessions \
 ```
 
 `attach-design` 会更新配置并在 BIDS session 已存在时写入 `events.tsv`。因此需要重新
-执行 BIDS 验证，但不会重做未变化的影像预处理。`preprocess_func` 不依赖设计矩阵；
-从 `validate_design` 开始的所有 GLM 相关 stages 都要求设计已经关联并通过检查。
+执行 BIDS 验证，但不会重做未变化的影像预处理。从 `validate_design` 开始的 stages 都
+要求设计已经关联并通过检查。
 
-### 处理指定 sessions 的 GLM
-
-当 selected sessions 已完成预处理且设计矩阵有效时，可以使用：
-
-```bash
-fmri-agent run-glm-sessions \
-  --batch <SUBJECT_WORKDIR>/batch.yaml \
-  --subject sub-05 \
-  --sessions 03,04,05
-```
-
-该命令先预检到最大 requested session 为止的完整 batch 前缀并固定全局 offsets，
-随后只对 requested sessions 完成设计验证、surface 投影、GLMsingle、beta 平滑、
-masking 和最终 QC。未请求的前序 sessions 不执行 GLM，但其保留 trial 数仍计入
-metadata 前缀。
+`--sessions` 可以只列目标 sessions；命令仍会预检到最大目标 session 为止的完整前缀，
+以保持 metadata offset 稳定。
 
 ### 单 session 规划
 
@@ -736,7 +564,7 @@ fmri-agent plan \
   --workdir <SESSION_WORKDIR> \
   --subject sub-05 \
   --session ses-01 \
-  --design <SESSION_DESIGN.npy> \
+  --design <SUBJECT_SOURCE_DIR>/Session_design/ses-01_design.npy \
   --runs 01 02 03 \
   --freesurfer-subject sub05
 ```
@@ -763,36 +591,6 @@ fmri-agent run \
 T1、解剖衍生产物和 subject 级 `reg_output`。
 需要跨多个 sessions 保持 batch 全局 stimulus index 时，应改用 batch 规划和
 `run-glm-sessions`，不要分别运行多份 standalone 配置。
-
-### 可信基准结果验证
-
-配置可以在执行前单独验证：
-
-```bash
-fmri-agent validate \
-  --config <PIPELINE_YAML> \
-  --stage preprocess_func
-```
-
-如果研究项目维护了经过审核的预处理基准数据，可以逐文件比较 selected runs：
-
-```bash
-fmri-agent verify-reference \
-  --config <PIPELINE_YAML> \
-  --reference-preproc-root <TRUSTED_PREPROC_ROOT>
-```
-
-命令以非零退出码报告不一致，并将 SHA-256 比较结果写入 QC JSON。基准比较是额外的
-一致性检查，不能替代新数据的影像 QC。
-
-## 数据安全
-
-- DICOM 输入保持只读。流水线产物写入配置指定的 outputs；例外是
-  `freesurfer.mode: recon_all`，其重建结果写入 `freesurfer.subjects_dir`，该目录
-  可以位于 workdir 外。
-- `pipeline.yaml`、manifest 和命令日志可能包含受限数据路径，不等同于匿名化产物。
-- 报告问题前应去除 subject 身份信息，并审核配置、日志和影像 metadata。
-- 不要将未审查的 DICOM、日志或中间影像提交到 Git。
 
 ## 开发与贡献
 

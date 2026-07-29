@@ -10,6 +10,7 @@ from fmri_pipeline.batch import (
     attach_designs,
     build_batch_plan,
     confirm_batch,
+    discover_session_directories,
     load_batch,
     session_candidate,
 )
@@ -67,6 +68,20 @@ def _build_batch(tmp_path, candidates, name="batch", **overrides):
     }
     parameters.update(overrides)
     return build_batch_plan(**parameters)
+
+
+def test_discover_session_directories_ignores_canonical_design_dir(tmp_path):
+    source = tmp_path / "subject"
+    first = source / "scan_20250607_120000"
+    second = source / "scan_20250608_120000"
+    first.mkdir(parents=True)
+    second.mkdir()
+    (source / "Session_design").mkdir()
+
+    assert discover_session_directories(source) == [
+        first.resolve(),
+        second.resolve(),
+    ]
 
 
 def test_session_time_prefers_dicom_metadata_and_falls_back_to_directory(tmp_path):
@@ -299,7 +314,7 @@ def test_attach_designs_updates_pending_batch_configs(tmp_path):
     design = np.zeros((1, 1, 332, 63), dtype=np.float32)
     for index in range(63):
         design[0, 0, index, index] = 1
-    np.save(design_root / "session-01_design.npy", design)
+    np.save(design_root / "ses-01_design.npy", design)
     batch = yaml.safe_load(batch_path.read_text())
     config = PipelineConfig.from_file(batch["sessions"][0]["config"])
     func = Path(config.data["outputs"]["bids_dir"]) / "sub-05" / "ses-01" / "func"
@@ -322,7 +337,7 @@ def test_attach_designs_updates_pending_batch_configs(tmp_path):
     assert config.data["beta_extraction"]["stimuli_per_run"] == 63
     assert config.data["beta_extraction"]["remove_every_n"] is None
     assert config.data["glm"]["design"]["path"].endswith(
-        "session-01_design.npy"
+        "ses-01_design.npy"
     )
 
 
