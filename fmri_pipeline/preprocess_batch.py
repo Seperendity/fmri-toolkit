@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import signal
+import socket
 import threading
 import time
 import uuid
@@ -48,13 +48,16 @@ from .runtime import (
     CancellationError,
     CancellationToken,
     ResourceLimits,
+    ResourceLease,
     ResourceManager,
     ResourceRequest,
     SubjectWorkdirLock,
     SystemResources,
     TelemetryWriter,
     atomic_write_json,
+    process_matches,
     resolve_resource_limits,
+    utc_now,
 )
 from .scheduler import (
     TERMINAL_TASK_STATES,
@@ -67,20 +70,25 @@ from .stages import (
     bids_validate,
     convert_bids,
     dicom_bids_audit,
+    downsampled_registration_output_paths,
     discover,
     freesurfer_prepare,
     generate_config,
+    native_registration_output_paths,
     prepare_session_fieldmap,
     prepare_shared_anatomy,
     prepare_shared_registration,
     preprocess_run,
+    preprocess_run_applywarp_output_paths,
+    preprocess_run_downsample_output_paths,
+    preprocess_run_epi_output_paths,
     preprocess_run_output_paths,
     registration_output_paths,
     session_fieldmap_output_paths,
     shared_anatomy_output_paths,
     validate_image_output,
     validate_config,
-    validate_preprocess_run_outputs,
+    validate_preprocess_run_phase_outputs,
 )
 from .state import StateStore
 
@@ -97,10 +105,22 @@ PREPARE_TASK_TYPES = frozenset(
         "prepare_session_fieldmap",
     }
 )
-ACTIVE_TASK_TYPES = PREPARE_TASK_TYPES | {
-    "preprocess_run",
-    "prepare_shared_registration",
-}
+RUN_PHASE_TASK_TYPES = frozenset(
+    {
+        "preprocess_run_epi",
+        "preprocess_run_applywarp",
+        "preprocess_run_downsample",
+    }
+)
+REGISTRATION_TASK_TYPES = frozenset(
+    {
+        "prepare_native_registration",
+        "prepare_downsampled_registration",
+    }
+)
+ACTIVE_TASK_TYPES = (
+    PREPARE_TASK_TYPES | RUN_PHASE_TASK_TYPES | REGISTRATION_TASK_TYPES
+)
 PREPARE_INPUT_STAGES = (
     ("discover", discover),
     ("generate_config", generate_config),
@@ -276,7 +296,6 @@ def build_preprocess_plan(
     dependency_only: Sequence[str],
     included: Sequence[str],
     limits: ResourceLimits,
-    system: SystemResources,
     resolved_execution: Mapping[str, object],
     cli_overrides: Mapping[str, object],
 ) -> Dict[str, object]:
@@ -285,7 +304,10 @@ def build_preprocess_plan(
     first_context = StageContext(first_config, None, None, "plan")
     anatomy_id = f"prepare_shared_anatomy:{subject}"
     freesurfer_id = f"freesurfer_prepare:{subject}"
-    registration_id = f"prepare_shared_registration:{subject}"
+    native_registration_id = f"prepare_native_registration:{subject}"
+    downsampled_registration_id = (
+        f"prepare_downsampled_registration:{subject}"
+    )
     tasks: List[Dict[str, object]] = [
         _task(
             anatomy_id,
@@ -330,42 +352,91 @@ def build_preprocess_plan(
         for run in selected_runs:
             bold = _planned_bold(config, run)
             sidecar = _sidecar(bold)
-            task_id = f"preprocess_func:{subject}:{session}:run-{run}"
-            dependencies = [anatomy_id, fieldmap_id]
-            if session != PROTOCOL_REGISTRATION_SESSION:
-                dependencies.append(registration_id)
-            run_task_ids[session].append(task_id)
+            task_prefix = f"preprocess_func:{subject}:{session}:run-{run}"
+            epi_id = f"{task_prefix}:epi_ready"
+            applywarp_id = f"{task_prefix}:applywarp"
+            downsample_id = f"{task_prefix}:downsample"
+            run_outputs = preprocess_run_output_paths(context, run)
+            is_registration_driver = (
+                session == PROTOCOL_REGISTRATION_SESSION
+                and run == PROTOCOL_REGISTRATION_RUN
+            )
+            run_task_ids[session].append(downsample_id)
             run_plan = {
                 "run": run,
-                "task_id": task_id,
+                "task_id": downsample_id,
+                "task_ids": {
+                    "epi_ready": epi_id,
+                    "applywarp": applywarp_id,
+                    "downsample": downsample_id,
+                },
                 "bold": str(bold),
                 "sidecar": str(sidecar),
-                "outputs": [
-                    str(path)
-                    for path in preprocess_run_output_paths(context, run)
-                ],
+                "outputs": [str(path) for path in run_outputs],
             }
             run_plans.append(run_plan)
-            tasks.append(
-                _task(
-                    task_id,
-                    "preprocess_run",
-                    session=session,
-                    dependencies=dependencies,
-                    expected_outputs=preprocess_run_output_paths(context, run),
-                    run=run,
-                    bold=str(bold),
-                    sidecar=str(sidecar),
-                    critical=(
-                        session == PROTOCOL_REGISTRATION_SESSION
-                        and run == PROTOCOL_REGISTRATION_RUN
-                    ),
-                    resource_policy={
-                        "run_tokens": 1,
-                        "command_level_admission": True,
+            phase_specs = (
+                (
+                    epi_id,
+                    "preprocess_run_epi",
+                    "epi_ready",
+                    [anatomy_id, fieldmap_id],
+                    preprocess_run_epi_output_paths(context, run),
+                    {"run": 1, "resource_class": "cpu"},
+                ),
+                (
+                    applywarp_id,
+                    "preprocess_run_applywarp",
+                    "applywarp",
+                    [epi_id],
+                    preprocess_run_applywarp_output_paths(context, run),
+                    {
+                        "run": 1,
+                        "heavy": 1,
+                        "io": 1,
+                        "memory_gb": limits.applywarp_memory_gb,
+                        "resource_class": "heavy",
                     },
-                )
+                ),
+                (
+                    downsample_id,
+                    "preprocess_run_downsample",
+                    "downsample",
+                    [applywarp_id],
+                    preprocess_run_downsample_output_paths(context, run),
+                    {
+                        "run": 1,
+                        "heavy": 1,
+                        "io": 1,
+                        "memory_gb": limits.mri_convert_memory_gb,
+                        "resource_class": "io-heavy",
+                    },
+                ),
             )
+            for (
+                phase_id,
+                task_type,
+                phase,
+                dependencies,
+                phase_outputs,
+                resource_policy,
+            ) in phase_specs:
+                tasks.append(
+                    _task(
+                        phase_id,
+                        task_type,
+                        session=session,
+                        dependencies=dependencies,
+                        expected_outputs=phase_outputs,
+                        run=run,
+                        phase=phase,
+                        bold=str(bold),
+                        sidecar=str(sidecar),
+                        run_outputs=[str(path) for path in run_outputs],
+                        critical=is_registration_driver,
+                        resource_policy=resource_policy,
+                    )
+                )
         session_plans.append(
             {
                 "session": session,
@@ -394,25 +465,44 @@ def build_preprocess_plan(
         )
 
     registration_outputs = registration_output_paths(first_context)
-    tasks.append(
-        _task(
-            registration_id,
-            "prepare_shared_registration",
-            session=PROTOCOL_REGISTRATION_SESSION,
-            dependencies=[
-                f"preprocess_func:{subject}:"
-                f"{PROTOCOL_REGISTRATION_SESSION}:"
-                f"run-{PROTOCOL_REGISTRATION_RUN}",
-                freesurfer_id,
-            ],
-            expected_outputs=registration_outputs,
-        )
+    driver_prefix = (
+        f"preprocess_func:{subject}:{PROTOCOL_REGISTRATION_SESSION}:"
+        f"run-{PROTOCOL_REGISTRATION_RUN}"
+    )
+    tasks.extend(
+        [
+            _task(
+                native_registration_id,
+                "prepare_native_registration",
+                session=PROTOCOL_REGISTRATION_SESSION,
+                dependencies=[f"{driver_prefix}:epi_ready", freesurfer_id],
+                expected_outputs=native_registration_output_paths(
+                    first_context
+                ),
+                phase="native",
+            ),
+            _task(
+                downsampled_registration_id,
+                "prepare_downsampled_registration",
+                session=PROTOCOL_REGISTRATION_SESSION,
+                dependencies=[f"{driver_prefix}:downsample", freesurfer_id],
+                expected_outputs=downsampled_registration_output_paths(
+                    first_context
+                ),
+                phase="downsampled",
+            ),
+        ]
     )
     for session in requested:
         config = configs[session]
         report_path = (
             Path(config.data["outputs"]["qc_dir"])
             / "preprocess_func_execution.json"
+        )
+        registration_dependencies = (
+            [native_registration_id, downsampled_registration_id]
+            if session == PROTOCOL_REGISTRATION_SESSION
+            else []
         )
         tasks.append(
             _task(
@@ -421,11 +511,7 @@ def build_preprocess_plan(
                 session=session,
                 dependencies=[
                     *run_task_ids[session],
-                    *(
-                        [registration_id]
-                        if session == PROTOCOL_REGISTRATION_SESSION
-                        else []
-                    ),
+                    *registration_dependencies,
                 ],
                 expected_outputs=[report_path],
             )
@@ -453,9 +539,13 @@ def build_preprocess_plan(
                 "registration": [str(path) for path in registration_outputs],
             },
             "resources": {
-                "limits": asdict(limits),
-                "system": asdict(system),
-                "resolved_batch_execution": dict(resolved_execution),
+                # Only requested policy belongs to the immutable plan identity.
+                # Effective limits and resource observations are resolved again
+                # for every coordinator launch and recorded in its report.
+                # Including volatile values such as MemAvailable or
+                # memory.current would make an otherwise identical plan
+                # impossible to resume.
+                "configured_batch_execution": dict(resolved_execution),
                 "cli_overrides": dict(cli_overrides),
             },
             "implementation_fingerprint": implementation_identity(),
@@ -463,13 +553,15 @@ def build_preprocess_plan(
                 first_config, "preprocess_func"
             ),
             "policy": {
-                "registration_before_later_sessions": True,
-                "queue": "stable_chronological_round_robin",
+                "registration_blocks_later_volume_sessions": False,
+                "registration_required_for_surface": True,
+                "queue": "phase_aware_chronological_round_robin",
                 "failure": "fail_independent",
                 "new_sessions_mutate_plan": False,
                 "worker_state_writes": False,
             },
         },
+        schema_version=2,
     )
 
 
@@ -568,6 +660,7 @@ class BatchPreprocessCoordinator:
         plan: Mapping[str, object],
         configs: Mapping[str, PipelineConfig],
         limits: ResourceLimits,
+        system_resources: SystemResources,
         subject_lock: SubjectWorkdirLock,
         max_prepare_workers: int,
         skip_prepare: bool,
@@ -586,6 +679,7 @@ class BatchPreprocessCoordinator:
         self.subject = str(plan["subject"])
         self.configs = dict(configs)
         self.limits = limits
+        self.system_resources = system_resources
         self.subject_lock = subject_lock
         self.max_prepare_workers = int(max_prepare_workers)
         self.skip_prepare = bool(skip_prepare)
@@ -602,6 +696,11 @@ class BatchPreprocessCoordinator:
         self.cancellation = CancellationToken()
         self.resources = ResourceManager(limits)
         workdir = Path(self.batch_path).parent
+        self.task_runtime_dir = workdir / "logs" / "batch_task_runtime"
+        self.activity_dir = self.task_runtime_dir / "activity"
+        self.receipt_dir = self.task_runtime_dir / "receipts"
+        self.activity_dir.mkdir(parents=True, exist_ok=True)
+        self.receipt_dir.mkdir(parents=True, exist_ok=True)
         self.telemetry = TelemetryWriter(
             workdir / "logs" / "batch_preprocess_telemetry.jsonl"
         )
@@ -623,13 +722,13 @@ class BatchPreprocessCoordinator:
         self.run_tasks = [
             task
             for task in self.tasks.values()
-            if task["task_type"] == "preprocess_run"
+            if task["task_type"] in RUN_PHASE_TASK_TYPES
         ]
-        self.registration_task = next(
+        self.registration_tasks = [
             task
             for task in self.tasks.values()
-            if task["task_type"] == "prepare_shared_registration"
-        )
+            if task["task_type"] in REGISTRATION_TASK_TYPES
+        ]
         self.finalize_tasks = [
             task
             for task in self.tasks.values()
@@ -670,12 +769,18 @@ class BatchPreprocessCoordinator:
         self.enqueued = set()
         self.active_prepare: Dict[Future, Dict[str, object]] = {}
         self.active: Dict[Future, Dict[str, object]] = {}
-        self.registration_future: Optional[Future] = None
-        self.registration_submitted = False
-        self._initialize_state()
+        self.active_registration: Dict[Future, Dict[str, object]] = {}
+        try:
+            self._initialize_state()
+        except BaseException:
+            if self.telemetry._thread.is_alive():
+                self.telemetry.close()
+            for store in self.stores.values():
+                store.close()
+            raise
 
     def _state_session(self, task: Mapping[str, object]) -> str:
-        if task["task_type"] == "prepare_shared_registration":
+        if task["task_type"] in REGISTRATION_TASK_TYPES:
             return PROTOCOL_REGISTRATION_SESSION
         session = task.get("session")
         if session is None:
@@ -710,6 +815,7 @@ class BatchPreprocessCoordinator:
                 dependencies=task["dependencies"],
             )
 
+        invalidated_task_ids = set()
         for task in self.tasks.values():
             task_id = str(task["task_id"])
             task_type = str(task["task_type"])
@@ -720,7 +826,11 @@ class BatchPreprocessCoordinator:
             record = store.task_record(run_id, task_id)
             status = str(record["status"])
             if status == "completed":
-                if (
+                if task_id in invalidated_task_ids:
+                    error = RuntimeError("upstream task output changed")
+                    self._mark_task_stale(task, store, run_id, error)
+                    status = "stale"
+                elif (
                     task_type in PREPARE_TASK_TYPES
                     and self._prepare_task_forced(task)
                 ):
@@ -774,25 +884,72 @@ class BatchPreprocessCoordinator:
                             "validation": validation,
                             "recovered_existing_output": True,
                         }
-                elif task_type == "preprocess_run":
+                elif (
+                    task_type in RUN_PHASE_TASK_TYPES
+                    and not store.task_is_reusable(run_id, task_id, signature)
+                ):
+                    error = RuntimeError(
+                        "recorded run phase output stats changed"
+                    )
+                    self._mark_task_stale(task, store, run_id, error)
+                    invalidated_task_ids.update(
+                        self._descendant_task_ids(task_id)
+                    )
+                    status = "stale"
+                elif task_type in RUN_PHASE_TASK_TYPES:
                     try:
-                        validation = validate_preprocess_run_outputs(
+                        validation = validate_preprocess_run_phase_outputs(
                             self._context(session),
                             str(task["run"]),
                             Path(str(task["bold"])),
+                            str(task["phase"]),
                         )
                     except BaseException as error:
-                        store.set_task_status(
-                            run_id, task_id, "stale", error=error
+                        self._mark_task_stale(task, store, run_id, error)
+                        invalidated_task_ids.update(
+                            self._descendant_task_ids(task_id)
                         )
                         status = "stale"
                     else:
                         self.results[task_id] = {
                             "run": task["run"],
+                            "phase": task["phase"],
                             "outputs": list(task["expected_outputs"]),
                             "validation": validation,
                             "recovered_existing_output": True,
                         }
+                elif task_type in REGISTRATION_TASK_TYPES:
+                    if not store.task_is_reusable(
+                        run_id, task_id, signature
+                    ):
+                        error = RuntimeError(
+                            "recorded registration output stats changed"
+                        )
+                        self._mark_task_stale(task, store, run_id, error)
+                        invalidated_task_ids.update(
+                            self._descendant_task_ids(task_id)
+                        )
+                        status = "stale"
+                    else:
+                        try:
+                            validation = self._validate_existing_task_outputs(
+                                task
+                            )
+                        except BaseException as error:
+                            self._mark_task_stale(
+                                task, store, run_id, error
+                            )
+                            invalidated_task_ids.update(
+                                self._descendant_task_ids(task_id)
+                            )
+                            status = "stale"
+                        else:
+                            self.results[task_id] = {
+                                "phase": task["phase"],
+                                "outputs": list(task["expected_outputs"]),
+                                "validation": validation,
+                                "recovered_existing_output": True,
+                            }
                 elif not _paths_valid(task["expected_outputs"]):
                     store.set_task_status(
                         run_id,
@@ -807,10 +964,12 @@ class BatchPreprocessCoordinator:
                     status = "pending"
                 else:
                     self.errors[task_id] = str(record["error"] or "failed")
-            elif status in {"interrupted", "stale"}:
+            elif status in {"interrupted", "stale", "blocked_dependency"}:
                 status = "pending"
             self.graph.set_status(task_id, status)
         self._recover_ready_prepare_outputs()
+        self._recover_ready_outputs(self.run_tasks)
+        self._recover_ready_outputs(self.registration_tasks)
         self._fail_missing_prepares_if_skipped()
         self._sync_blocked_state()
 
@@ -823,6 +982,229 @@ class BatchPreprocessCoordinator:
             target_stage="preprocess_func",
             current_stage="preprocess_func",
         )
+
+    def _task_signature(self, task: Mapping[str, object]) -> str:
+        return task_signature(self.plan_id, task)
+
+    def _activity_path(self, task: Mapping[str, object]) -> Path:
+        return self.activity_dir / f"{self._task_signature(task)}.json"
+
+    def _receipt_path(self, task: Mapping[str, object]) -> Path:
+        return self.receipt_dir / f"{self._task_signature(task)}.json"
+
+    def _receipt_matches(self, task: Mapping[str, object]) -> bool:
+        path = self._receipt_path(task)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return False
+        expected_outputs = [str(value) for value in task["expected_outputs"]]
+        if (
+            payload.get("schema_version") != 1
+            or payload.get("state") != "completed"
+            or payload.get("plan_id") != self.plan_id
+            or payload.get("task_id") != task["task_id"]
+            or payload.get("task_signature") != self._task_signature(task)
+            or payload.get("outputs") != expected_outputs
+        ):
+            return False
+        recorded_stats = payload.get("output_stats")
+        if not isinstance(recorded_stats, list) or len(recorded_stats) != len(
+            expected_outputs
+        ):
+            return False
+        for output, recorded in zip(expected_outputs, recorded_stats):
+            if not isinstance(recorded, Mapping):
+                return False
+            try:
+                stat = Path(output).stat()
+            except OSError:
+                return False
+            if (
+                recorded.get("path") != output
+                or recorded.get("size") != stat.st_size
+                or recorded.get("mtime_ns") != stat.st_mtime_ns
+            ):
+                return False
+        return True
+
+    def _write_task_receipt(
+        self,
+        task: Mapping[str, object],
+        result: Mapping[str, object],
+    ) -> Path:
+        outputs = [str(Path(value)) for value in result.get("outputs", [])]
+        expected = [str(value) for value in task["expected_outputs"]]
+        if outputs != expected:
+            raise ValueError(
+                f"receipt outputs disagree for {task['task_id']}"
+            )
+        output_stats = []
+        for output in outputs:
+            stat = Path(output).stat()
+            output_stats.append(
+                {
+                    "path": output,
+                    "size": stat.st_size,
+                    "mtime_ns": stat.st_mtime_ns,
+                }
+            )
+        path = self._receipt_path(task)
+        atomic_write_json(
+            path,
+            {
+                "schema_version": 1,
+                "state": "completed",
+                "plan_id": self.plan_id,
+                "task_id": task["task_id"],
+                "task_type": task["task_type"],
+                "task_signature": self._task_signature(task),
+                "session": task.get("session"),
+                "run": task.get("run"),
+                "phase": task.get("phase"),
+                "outputs": outputs,
+                "output_stats": output_stats,
+                "completed_at": utc_now(),
+            },
+        )
+        return path
+
+    def _matching_live_activity(
+        self, task: Mapping[str, object]
+    ) -> Optional[Dict[str, object]]:
+        path = self._activity_path(task)
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return None
+        context = payload.get("context")
+        if (
+            payload.get("schema_version") != 1
+            or payload.get("state") != "running"
+            or not isinstance(context, Mapping)
+            or context.get("plan_id") != self.plan_id
+            or context.get("task_id") != task["task_id"]
+            or context.get("task_signature") != self._task_signature(task)
+        ):
+            return None
+        host = str(payload.get("host") or "")
+        if host != socket.gethostname():
+            raise RuntimeError(
+                f"task {task['task_id']} has a running command recorded "
+                f"on another host: {host or 'unknown'}"
+            )
+        try:
+            pid = int(payload["pid"])
+            start_ticks = int(payload["start_ticks"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        argv = payload.get("argv")
+        if argv is not None and not isinstance(argv, list):
+            return None
+        if not process_matches(pid, start_ticks, argv):
+            return None
+        return dict(payload)
+
+    def _wait_for_orphan(
+        self, task: Mapping[str, object]
+    ) -> Optional[Dict[str, object]]:
+        activity = self._matching_live_activity(task)
+        if activity is None:
+            return None
+        pid = int(activity["pid"])
+        start_ticks = int(activity["start_ticks"])
+        argv = activity.get("argv")
+        started = time.monotonic()
+        self.telemetry.emit(
+            {
+                "event": "orphan_command_adopted",
+                "plan_id": self.plan_id,
+                "task_id": task["task_id"],
+                "pid": pid,
+                "argv": argv,
+            }
+        )
+        while process_matches(pid, start_ticks, argv):
+            if self.cancellation.wait(0.25):
+                self.cancellation.check()
+        adopted = {
+            "pid": pid,
+            "argv": argv,
+            "wait_seconds": time.monotonic() - started,
+        }
+        self.telemetry.emit(
+            {
+                "event": "orphan_command_released",
+                "plan_id": self.plan_id,
+                "task_id": task["task_id"],
+                **adopted,
+            }
+        )
+        return adopted
+
+    def _validate_existing_task_outputs(
+        self, task: Mapping[str, object]
+    ) -> Dict[str, object]:
+        task_type = str(task["task_type"])
+        if task_type in PREPARE_TASK_TYPES:
+            return _validate_preparation_outputs(task)
+        if task_type in RUN_PHASE_TASK_TYPES:
+            return validate_preprocess_run_phase_outputs(
+                self._context(str(task["session"])),
+                str(task["run"]),
+                Path(str(task["bold"])),
+                str(task["phase"]),
+            )
+        if task_type in REGISTRATION_TASK_TYPES:
+            if not _paths_valid(task["expected_outputs"]):
+                raise ValueError(
+                    f"registration outputs are incomplete: {task['task_id']}"
+                )
+            return {
+                "valid": True,
+                "phase": task.get("phase"),
+                "outputs": list(task["expected_outputs"]),
+            }
+        raise ValueError(f"unsupported recoverable task: {task_type}")
+
+    def _recover_ready_outputs(
+        self,
+        tasks: Sequence[Mapping[str, object]],
+    ) -> None:
+        progress = True
+        while progress:
+            progress = False
+            for task in tasks:
+                task_id = str(task["task_id"])
+                if self.graph.status(task_id) != "ready":
+                    continue
+                if self._matching_live_activity(task) is not None:
+                    continue
+                try:
+                    validation = self._validate_existing_task_outputs(task)
+                except Exception:
+                    continue
+                receipt_verified = self._receipt_matches(task)
+                self._set_ready_and_start(task)
+                result: Dict[str, object] = {
+                    "outputs": [
+                        Path(path) for path in task["expected_outputs"]
+                    ],
+                    "validation": {
+                        **validation,
+                        "recovered": True,
+                        "receipt_verified": receipt_verified,
+                    },
+                    "recovered_existing_output": True,
+                }
+                if task.get("run") is not None:
+                    result["run"] = task["run"]
+                if task.get("phase") is not None:
+                    result["phase"] = task["phase"]
+                receipt = self._write_task_receipt(task, result)
+                result["receipt"] = str(receipt)
+                self._finish_task(task, result)
+                progress = True
 
     @staticmethod
     def _prepare_target(task: Mapping[str, object]) -> str:
@@ -851,6 +1233,72 @@ class BatchPreprocessCoordinator:
         if task_type == "freesurfer_prepare":
             return (2, 0)
         return (3, _session_number(session))
+
+    def _descendant_task_ids(self, root_task_id: str) -> set:
+        descendants = set()
+        frontier = [str(root_task_id)]
+        while frontier:
+            current = frontier.pop()
+            for candidate in self.tasks.values():
+                candidate_id = str(candidate["task_id"])
+                if candidate_id in descendants:
+                    continue
+                if current not in candidate["dependencies"]:
+                    continue
+                descendants.add(candidate_id)
+                frontier.append(candidate_id)
+        return descendants
+
+    def _quarantine_invalid_task_outputs(
+        self,
+        task: Mapping[str, object],
+        error: BaseException,
+    ) -> List[Path]:
+        token = f"{int(time.time())}-{uuid.uuid4().hex[:8]}"
+        quarantined = []
+        for value in task["expected_outputs"]:
+            path = Path(value)
+            if not path.is_file():
+                continue
+            destination = path.with_name(f"{path.name}.invalid-{token}")
+            os.replace(str(path), str(destination))
+            quarantined.append(destination)
+        if quarantined:
+            task_label = str(task["task_id"]).replace(":", "_")
+            atomic_write_json(
+                self.batch_path.parent
+                / "logs"
+                / "task_quarantine"
+                / f"{task_label}.{token}.json",
+                {
+                    "task_id": task["task_id"],
+                    "error": f"{type(error).__name__}: {error}",
+                    "plan_id": self.plan_id,
+                    "quarantined": [str(path) for path in quarantined],
+                },
+            )
+        return quarantined
+
+    def _mark_task_stale(
+        self,
+        task: Mapping[str, object],
+        store: StateStore,
+        run_id: str,
+        error: BaseException,
+    ) -> None:
+        quarantined = self._quarantine_invalid_task_outputs(task, error)
+        detail = (
+            f"{error}; quarantined: "
+            + ", ".join(str(path) for path in quarantined)
+            if quarantined
+            else str(error)
+        )
+        store.set_task_status(
+            run_id,
+            str(task["task_id"]),
+            "stale",
+            error=detail,
+        )
 
     def _quarantine_invalid_prepare(
         self,
@@ -896,6 +1344,8 @@ class BatchPreprocessCoordinator:
                     or self._prepare_task_forced(task)
                 ):
                     continue
+                if self._matching_live_activity(task) is not None:
+                    continue
                 try:
                     validation = _validate_preparation_outputs(task)
                 except Exception as error:
@@ -903,17 +1353,18 @@ class BatchPreprocessCoordinator:
                     continue
                 self._set_ready_and_start(task)
                 outputs = [Path(path) for path in task["expected_outputs"]]
-                self._finish_task(
-                    task,
-                    {
-                        "outputs": outputs,
-                        "validation": {
-                            **validation,
-                            "recovered": True,
-                        },
-                        "recovered_existing_output": True,
+                result: Dict[str, object] = {
+                    "outputs": outputs,
+                    "validation": {
+                        **validation,
+                        "recovered": True,
+                        "receipt_verified": self._receipt_matches(task),
                     },
-                )
+                    "recovered_existing_output": True,
+                }
+                receipt = self._write_task_receipt(task, result)
+                result["receipt"] = str(receipt)
+                self._finish_task(task, result)
                 progress = True
 
     def _fail_missing_prepares_if_skipped(self) -> None:
@@ -937,30 +1388,6 @@ class BatchPreprocessCoordinator:
             )
             self.errors[task_id] = str(error)
             self.graph.set_status(task_id, "failed")
-
-    def _quarantine_invalid_run(
-        self,
-        task: Mapping[str, object],
-        error: BaseException,
-    ) -> Optional[Path]:
-        paths = [Path(value) for value in task["expected_outputs"]]
-        existing = [path for path in paths if path.exists()]
-        if not existing:
-            return None
-        run_dir = existing[0].parent
-        quarantine = run_dir.with_name(
-            f"{run_dir.name}.invalid-{int(time.time())}-{uuid.uuid4().hex[:8]}"
-        )
-        os.replace(str(run_dir), str(quarantine))
-        atomic_write_json(
-            quarantine / "validation_failure.json",
-            {
-                "task_id": task["task_id"],
-                "error": f"{type(error).__name__}: {error}",
-                "plan_id": self.plan_id,
-            },
-        )
-        return quarantine
 
     @staticmethod
     def _preparation_stages(
@@ -991,11 +1418,16 @@ class BatchPreprocessCoordinator:
         session = self._state_session(task)
         task_type = str(task["task_type"])
         target = self._prepare_target(task)
+        signature = self._task_signature(task)
         runner = self.runners[session].child(
             Path(self.configs[session].data["outputs"]["logs_dir"])
             / "batch_prepare"
             / f"{task_type}.commands.jsonl",
-            context={"task_id": task["task_id"]},
+            context={
+                "task_id": task["task_id"],
+                "task_signature": signature,
+            },
+            activity_path=self._activity_path(task),
         )
         run_id = (
             f"{self.subject}-{session}-prepare-"
@@ -1050,6 +1482,7 @@ class BatchPreprocessCoordinator:
     def _prepare_worker(
         self, task: Mapping[str, object]
     ) -> Mapping[str, object]:
+        adopted = self._wait_for_orphan(task)
         if self._injected_prepare_worker is not None:
             result = self._injected_prepare_worker(task)
         else:
@@ -1067,84 +1500,144 @@ class BatchPreprocessCoordinator:
             raise ValueError(
                 f"preparation outputs are invalid: {task['task_id']}"
             ) from error
-        return {
+        final_result: Dict[str, object] = {
             **dict(result),
             "outputs": outputs,
             "validation": validation,
         }
+        if adopted is not None:
+            final_result["adopted_orphan"] = adopted
+        receipt = self._write_task_receipt(task, final_result)
+        final_result["receipt"] = str(receipt)
+        return final_result
 
     def _execute_run(self, task: Mapping[str, object]) -> Mapping[str, object]:
         if self._injected_run_worker is not None:
-            return self._injected_run_worker(task)
-        session = str(task["session"])
-        run = str(task["run"])
-        context = self._context(session)
-        runner = self.runners[session].child(
-            Path(context.outputs["logs_dir"])
-            / "preprocess_func"
-            / self.subject
-            / session
-            / f"run-{run}.commands.jsonl",
-            context={"task_id": task["task_id"], "run": run},
-        )
-        if all(Path(path).exists() for path in task["expected_outputs"]):
-            try:
-                validation = validate_preprocess_run_outputs(
-                    context, run, Path(str(task["bold"]))
-                )
-            except BaseException as error:
-                self._quarantine_invalid_run(task, error)
-            else:
-                return {
+            result = self._injected_run_worker(task)
+        else:
+            session = str(task["session"])
+            run = str(task["run"])
+            context = self._context(session)
+            signature = self._task_signature(task)
+            runner = self.runners[session].child(
+                Path(context.outputs["logs_dir"])
+                / "preprocess_func"
+                / self.subject
+                / session
+                / f"run-{run}.commands.jsonl",
+                context={
+                    "task_id": task["task_id"],
+                    "task_signature": signature,
                     "run": run,
-                    "outputs": [Path(path) for path in task["expected_outputs"]],
-                    "validation": validation,
-                    "recovered_existing_output": True,
-                    "duration_seconds": 0.0,
-                    "command_log": str(runner.log_path),
-                }
-        return preprocess_run(
-            context,
-            run,
-            Path(str(task["bold"])),
-            runner=runner,
-            validate_outputs=True,
+                    "phase": task["phase"],
+                },
+                command_level_admission=False,
+                activity_path=self._activity_path(task),
+            )
+            result = preprocess_run(
+                context,
+                run,
+                Path(str(task["bold"])),
+                runner=runner,
+                validate_outputs=True,
+                phase=str(task["phase"]),
+            )
+        outputs = [Path(path) for path in result.get("outputs", [])]
+        expected = [str(path) for path in task["expected_outputs"]]
+        if [str(path) for path in outputs] != expected:
+            raise ValueError(
+                f"run phase outputs disagree for {task['task_id']}"
+            )
+        return {
+            **dict(result),
+            "outputs": outputs,
+        }
+
+    @staticmethod
+    def _resource_request(
+        task: Mapping[str, object],
+    ) -> ResourceRequest:
+        policy = dict(task.get("resource_policy") or {})
+        return ResourceRequest(
+            run=int(policy.get("run", 0)),
+            heavy=int(policy.get("heavy", 0)),
+            io=int(policy.get("io", 0)),
+            memory_gb=float(policy.get("memory_gb", 0.0)),
+            resource_class=str(
+                policy.get("resource_class", "light")
+            ),
         )
 
-    def _run_worker(self, task: Mapping[str, object]) -> Mapping[str, object]:
-        request = ResourceRequest(run=1, resource_class="run")
-        with self.resources.acquire(
-            request,
-            owner=str(task["task_id"]),
-            cancellation=self.cancellation,
-        ):
-            return self._execute_run(task)
+    def _run_worker(
+        self,
+        task: Mapping[str, object],
+        lease: ResourceLease,
+    ) -> Mapping[str, object]:
+        try:
+            adopted = self._wait_for_orphan(task)
+            result = dict(self._execute_run(task))
+            if adopted is not None:
+                result["adopted_orphan"] = adopted
+            receipt = self._write_task_receipt(task, result)
+            result["receipt"] = str(receipt)
+            return result
+        finally:
+            lease.release()
 
     def _execute_registration(
         self, task: Mapping[str, object]
     ) -> Mapping[str, object]:
+        adopted = self._wait_for_orphan(task)
         if self._injected_registration_worker is not None:
-            return self._injected_registration_worker(task)
-        session = PROTOCOL_REGISTRATION_SESSION
-        context = self._context(session)
-        runner = self.runners[session].child(
-            Path(context.outputs["logs_dir"])
-            / "preprocess_func"
-            / self.subject
-            / session
-            / "run-01.commands.jsonl",
-            context={"task_id": task["task_id"], "run": "01"},
-        )
-        outputs = prepare_shared_registration(context, runner=runner)
-        if not _paths_valid([str(path) for path in outputs]):
+            result = self._injected_registration_worker(task)
+        else:
+            session = PROTOCOL_REGISTRATION_SESSION
+            context = self._context(session)
+            signature = self._task_signature(task)
+            runner = self.runners[session].child(
+                Path(context.outputs["logs_dir"])
+                / "preprocess_func"
+                / self.subject
+                / session
+                / "run-01.commands.jsonl",
+                context={
+                    "task_id": task["task_id"],
+                    "task_signature": signature,
+                    "run": "01",
+                    "phase": task["phase"],
+                },
+                activity_path=self._activity_path(task),
+            )
+            outputs = prepare_shared_registration(
+                context,
+                runner=runner,
+                phase=str(task["phase"]),
+            )
+            result = {
+                "outputs": outputs,
+                "validation": {
+                    "valid": True,
+                    "phase": task["phase"],
+                    "outputs": [str(path) for path in outputs],
+                },
+            }
+        outputs = [Path(path) for path in result.get("outputs", [])]
+        expected = [str(path) for path in task["expected_outputs"]]
+        if [str(path) for path in outputs] != expected:
+            raise ValueError(
+                f"registration outputs disagree for {task['task_id']}"
+            )
+        if not _paths_valid(expected):
             raise ValueError("shared registration outputs are missing or empty")
-        return {
+        final_result: Dict[str, object] = {
+            **dict(result),
             "outputs": outputs,
-            "validation": {
-                "valid": True,
-                "outputs": [str(path) for path in outputs],
-            },
         }
+        if adopted is not None:
+            final_result["adopted_orphan"] = adopted
+        receipt = self._write_task_receipt(task, final_result)
+        final_result["receipt"] = str(receipt)
+        return final_result
 
     def _set_ready_and_start(self, task: Mapping[str, object]) -> None:
         session = self._state_session(task)
@@ -1202,37 +1695,50 @@ class BatchPreprocessCoordinator:
             future = executor.submit(self._prepare_worker, task)
             self.active_prepare[future] = task
 
-    def _submit_registration(
+    def _submit_registrations(
         self,
         executor: ThreadPoolExecutor,
     ) -> None:
-        task = self.registration_task
-        task_id = str(task["task_id"])
-        if (
-            self.registration_submitted
-            or self.graph.status(task_id) != "ready"
-            or self.cancellation.cancelled
-        ):
+        if self.cancellation.cancelled:
             return
-        self._set_ready_and_start(task)
-        self.registration_future = executor.submit(
-            self._execute_registration, task
-        )
-        self.registration_submitted = True
+        self._recover_ready_outputs(self.registration_tasks)
+        for task in self.registration_tasks:
+            task_id = str(task["task_id"])
+            if self.graph.status(task_id) != "ready":
+                continue
+            self._set_ready_and_start(task)
+            future = executor.submit(self._execute_registration, task)
+            self.active_registration[future] = task
 
     def _dispatch_ready_runs(self, executor: ThreadPoolExecutor) -> None:
         if self.cancellation.cancelled:
             return
+        self._recover_ready_outputs(self.run_tasks)
         self._enqueue_ready_runs()
-        while len(self.active) < self.limits.max_run_workers:
+        candidates = len(self.queue)
+        examined = 0
+        deferred: List[QueueTask] = []
+        while (
+            len(self.active) < self.limits.max_run_workers
+            and examined < candidates
+        ):
             selected = self.queue.pop()
             if selected is None:
                 break
-            self.enqueued.discard(selected.task_id)
+            examined += 1
             task = self.tasks[selected.task_id]
+            lease = self.resources.try_acquire(
+                self._resource_request(task),
+                owner=selected.task_id,
+            )
+            if lease is None:
+                deferred.append(selected)
+                continue
+            self.enqueued.discard(selected.task_id)
             self._set_ready_and_start(task)
-            future = executor.submit(self._run_worker, task)
+            future = executor.submit(self._run_worker, task, lease)
             self.active[future] = task
+        self.queue.add(deferred)
 
     def _finish_task(
         self,
@@ -1286,7 +1792,7 @@ class BatchPreprocessCoordinator:
         for task in [
             *self.prepare_tasks,
             *self.run_tasks,
-            self.registration_task,
+            *self.registration_tasks,
             *self.finalize_tasks,
         ]:
             task_id = str(task["task_id"])
@@ -1318,6 +1824,7 @@ class BatchPreprocessCoordinator:
             "task_type": task["task_type"],
             "session": task.get("session"),
             "run": task.get("run"),
+            "phase": task.get("phase"),
             "status": self.graph.status(task_id),
             "dependencies": task["dependencies"],
             "wait_reason": self.graph.wait_reason(task_id),
@@ -1337,36 +1844,54 @@ class BatchPreprocessCoordinator:
                 task
                 for task in task_reports
                 if task["session"] == session
-                and task["task_type"] == "preprocess_run"
+                and task["task_type"] in RUN_PHASE_TASK_TYPES
             ]
+            run_statuses = {}
+            for run in sorted(
+                {str(task["run"]) for task in session_tasks},
+                key=int,
+            ):
+                run_tasks = [
+                    task for task in session_tasks if task["run"] == run
+                ]
+                downsample = next(
+                    task
+                    for task in run_tasks
+                    if task["phase"] == "downsample"
+                )
+                states = {str(task["status"]) for task in run_tasks}
+                if downsample["status"] == "completed":
+                    run_statuses[run] = "completed"
+                elif "failed" in states:
+                    run_statuses[run] = "failed"
+                elif "interrupted" in states:
+                    run_statuses[run] = "interrupted"
+                elif "blocked_dependency" in states:
+                    run_statuses[run] = "blocked_dependency"
             sessions.append(
                 {
                     "session": session,
                     "requested": session in requested,
                     "completed_runs": [
-                        task["run"]
-                        for task in session_tasks
-                        if task["status"] == "completed"
+                        run for run, state in run_statuses.items()
+                        if state == "completed"
                     ],
                     "failed_runs": [
-                        task["run"]
-                        for task in session_tasks
-                        if task["status"] == "failed"
+                        run for run, state in run_statuses.items()
+                        if state == "failed"
                     ],
                     "blocked_runs": [
-                        task["run"]
-                        for task in session_tasks
-                        if task["status"] == "blocked_dependency"
+                        run for run, state in run_statuses.items()
+                        if state == "blocked_dependency"
                     ],
                     "interrupted_runs": [
-                        task["run"]
-                        for task in session_tasks
-                        if task["status"] == "interrupted"
+                        run for run, state in run_statuses.items()
+                        if state == "interrupted"
                     ],
                 }
             )
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "batch": str(self.batch_path),
             "plan_id": self.plan_id,
             "subject": self.subject,
@@ -1383,7 +1908,10 @@ class BatchPreprocessCoordinator:
                 for task in task_reports
                 if task["task_type"] in PREPARE_TASK_TYPES
             ],
-            "resources": self.resources.snapshot(),
+            "resources": {
+                **self.resources.snapshot(),
+                "system": asdict(self.system_resources),
+            },
             "telemetry": {
                 "path": str(self.telemetry.path),
                 **self.telemetry.summary(),
@@ -1404,7 +1932,8 @@ class BatchPreprocessCoordinator:
             run_dependencies = [
                 dependency
                 for dependency in dependencies
-                if self.tasks[dependency]["task_type"] == "preprocess_run"
+                if self.tasks[dependency]["task_type"]
+                == "preprocess_run_downsample"
             ]
             statuses = [self.graph.status(value) for value in dependencies]
             config = self.configs[session]
@@ -1412,6 +1941,19 @@ class BatchPreprocessCoordinator:
             run_reports = [
                 self._task_report(self.tasks[dependency])
                 for dependency in run_dependencies
+            ]
+            registration_reports = [
+                self._task_report(registration_task)
+                for registration_task in self.registration_tasks
+            ]
+            registration_ready = all(
+                item["status"] == "completed"
+                for item in registration_reports
+            )
+            registration_outputs = [
+                str(path)
+                for registration_task in self.registration_tasks
+                for path in registration_task["expected_outputs"]
             ]
             valid = all(status == "completed" for status in statuses)
             session_report = {
@@ -1428,13 +1970,12 @@ class BatchPreprocessCoordinator:
                 ),
                 "registration_reused": (
                     session != PROTOCOL_REGISTRATION_SESSION
+                    and registration_ready
                 ),
-                "registration_outputs": [
-                    str(path)
-                    for path in registration_output_paths(
-                        self._context(PROTOCOL_REGISTRATION_SESSION)
-                    )
-                ],
+                "registration_ready": registration_ready,
+                "registration_required_for_surface": True,
+                "registration_tasks": registration_reports,
+                "registration_outputs": registration_outputs,
                 "runs": run_reports,
                 "failures": {
                     str(item["run"]): item["error"]
@@ -1456,19 +1997,24 @@ class BatchPreprocessCoordinator:
                 outputs = [
                     Path(path)
                     for dependency in run_dependencies
-                    for path in self.results[dependency]["outputs"]
+                    for path in self.tasks[dependency]["run_outputs"]
                 ]
                 if session == PROTOCOL_REGISTRATION_SESSION:
                     outputs.extend(
                         Path(path)
-                        for path in self.registration_task["expected_outputs"]
+                        for registration_task in self.registration_tasks
+                        for path in registration_task["expected_outputs"]
                     )
                 outputs.append(report_path)
                 store.finish_task(
                     run_id,
                     task_id,
                     outputs,
-                    validation={"valid": True, "runs": len(run_dependencies)},
+                    validation={
+                        "valid": True,
+                        "runs": len(run_dependencies),
+                        "registration_ready": registration_ready,
+                    },
                 )
                 self.results[task_id] = {
                     "outputs": [str(path) for path in outputs],
@@ -1491,7 +2037,7 @@ class BatchPreprocessCoordinator:
         for task in [
             *self.prepare_tasks,
             *self.run_tasks,
-            self.registration_task,
+            *self.registration_tasks,
         ]:
             task_id = str(task["task_id"])
             if self.graph.status(task_id) in TERMINAL_TASK_STATES:
@@ -1524,7 +2070,7 @@ class BatchPreprocessCoordinator:
                     max_workers=self.limits.max_run_workers,
                     thread_name_prefix="fmri-cross-session-run",
                 ) as run_executor, ThreadPoolExecutor(
-                    max_workers=1,
+                    max_workers=max(1, len(self.registration_tasks)),
                     thread_name_prefix="fmri-shared-registration",
                 ) as prerequisite_executor, ThreadPoolExecutor(
                     max_workers=self.max_prepare_workers,
@@ -1534,12 +2080,11 @@ class BatchPreprocessCoordinator:
                         if self.cancellation.cancelled:
                             self._cancel_processes()
                         self._dispatch_ready_prepares(prepare_executor)
-                        self._submit_registration(prerequisite_executor)
+                        self._submit_registrations(prerequisite_executor)
                         self._dispatch_ready_runs(run_executor)
 
                         pending_futures = set(self.active)
-                        if self.registration_future is not None:
-                            pending_futures.add(self.registration_future)
+                        pending_futures.update(self.active_registration)
                         pending_futures.update(self.active_prepare)
                         if not pending_futures:
                             self._sync_blocked_state()
@@ -1558,10 +2103,10 @@ class BatchPreprocessCoordinator:
                             # Refresh once after dependency changes before
                             # diagnosing an impossible scheduler state.
                             self._dispatch_ready_prepares(prepare_executor)
-                            self._submit_registration(prerequisite_executor)
+                            self._submit_registrations(prerequisite_executor)
                             self._enqueue_ready_runs()
                             if (
-                                self.registration_future is None
+                                not self.active_registration
                                 and not self.active_prepare
                                 and len(self.queue) == 0
                             ):
@@ -1598,9 +2143,8 @@ class BatchPreprocessCoordinator:
                         for future in done:
                             if future in self.active_prepare:
                                 task = self.active_prepare.pop(future)
-                            elif future is self.registration_future:
-                                task = self.registration_task
-                                self.registration_future = None
+                            elif future in self.active_registration:
+                                task = self.active_registration.pop(future)
                             else:
                                 task = self.active.pop(future)
                             try:
@@ -1612,7 +2156,7 @@ class BatchPreprocessCoordinator:
                         self._sync_blocked_state()
                         # Refill known free run slots before synchronous report IO.
                         self._dispatch_ready_prepares(prepare_executor)
-                        self._submit_registration(prerequisite_executor)
+                        self._submit_registrations(prerequisite_executor)
                         self._dispatch_ready_runs(run_executor)
                         self._write_report(
                             "cancelling"
@@ -1624,12 +2168,16 @@ class BatchPreprocessCoordinator:
                     self._mark_unstarted_interrupted()
                 self._sync_blocked_state()
                 self._finalize_sessions()
-                requested_finalize = [
+                required_task_ids = [
                     str(task["task_id"]) for task in self.finalize_tasks
                 ]
+                required_task_ids.extend(
+                    str(task["task_id"])
+                    for task in self.registration_tasks
+                )
                 valid = all(
                     self.graph.status(task_id) == "completed"
-                    for task_id in requested_finalize
+                    for task_id in required_task_ids
                 )
                 status = (
                     "interrupted"
@@ -1752,7 +2300,6 @@ def run_preprocess_sessions(
             dependency_only=dependency_only,
             included=included,
             limits=limits,
-            system=system,
             resolved_execution=resolved_execution,
             cli_overrides=overrides,
         )
@@ -1763,6 +2310,7 @@ def run_preprocess_sessions(
             plan=plan,
             configs=configs,
             limits=limits,
+            system_resources=system,
             subject_lock=subject_lock,
             max_prepare_workers=max_prepare_workers,
             skip_prepare=skip_prepare,

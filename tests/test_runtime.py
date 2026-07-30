@@ -106,6 +106,82 @@ def test_resource_manager_accounts_atomically_and_reports_wait_reason():
     }
 
 
+def test_resource_manager_try_acquire_does_not_block_a_worker():
+    manager = ResourceManager(
+        ResourceLimits(
+            max_run_workers=2,
+            max_heavy_workers=1,
+            max_io_workers=1,
+            memory_budget_gb=64,
+            memory_reserve_gb=0,
+            applywarp_memory_gb=32,
+            mri_convert_memory_gb=8,
+            effective_memory_budget_gb=64,
+        )
+    )
+    request = ResourceRequest(
+        run=1,
+        heavy=1,
+        io=1,
+        memory_gb=32,
+        resource_class="heavy",
+    )
+    first = manager.try_acquire(request, owner="first")
+    assert first is not None
+    assert manager.try_acquire(request, owner="second") is None
+    assert manager.snapshot()["waiting"]["second"] == "heavy_tokens"
+    first.release()
+    second = manager.try_acquire(request, owner="second")
+    assert second is not None
+    second.release()
+
+
+def test_phase_lease_disables_duplicate_command_admission(tmp_path: Path):
+    manager = ResourceManager(
+        ResourceLimits(
+            max_run_workers=1,
+            max_heavy_workers=1,
+            max_io_workers=1,
+            memory_budget_gb=64,
+            memory_reserve_gb=0,
+            applywarp_memory_gb=32,
+            mri_convert_memory_gb=8,
+            effective_memory_budget_gb=64,
+        )
+    )
+    tool = tmp_path / "applywarp"
+    tool.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    tool.chmod(0o755)
+    request = manager.command_request([str(tool)])
+    outer = manager.acquire(request, owner="phase")
+    runner = CommandRunner(
+        tmp_path / "root.jsonl",
+        resources=manager,
+    ).child(
+        tmp_path / "phase.jsonl",
+        command_level_admission=False,
+    )
+    outcome = {}
+
+    def execute():
+        try:
+            outcome["result"] = runner.run([str(tool)])
+        except BaseException as error:
+            outcome["error"] = error
+
+    thread = threading.Thread(target=execute)
+    thread.start()
+    thread.join(timeout=1)
+    try:
+        assert not thread.is_alive(), manager.snapshot()
+        assert "error" not in outcome
+        assert outcome["result"].returncode == 0
+        assert manager.snapshot()["peak"]["heavy"] == 1
+    finally:
+        outer.release()
+        thread.join(timeout=1)
+
+
 def test_atomic_json_and_subject_lock(tmp_path: Path):
     report = tmp_path / "report.json"
     atomic_write_json(report, {"value": 1})
@@ -148,8 +224,11 @@ def test_command_runner_emits_telemetry_and_uses_child_log(tmp_path: Path):
         context={"task_id": "task-1", "session": "ses-01"},
         sample_interval_seconds=0.01,
     )
+    activity_path = tmp_path / "task-1.activity.json"
     child = runner.child(
-        tmp_path / "run-01.jsonl", context={"run": "01"}
+        tmp_path / "run-01.jsonl",
+        context={"run": "01"},
+        activity_path=activity_path,
     )
     result = child.run(
         [
@@ -179,6 +258,13 @@ def test_command_runner_emits_telemetry_and_uses_child_log(tmp_path: Path):
     assert samples
     assert all(sample["task_id"] == "task-1" for sample in samples)
     assert telemetry.summary()["samples"] == len(samples)
+    activity = json.loads(activity_path.read_text(encoding="utf-8"))
+    assert activity["state"] == "completed"
+    assert activity["pid"] == result.pid
+    assert isinstance(activity["start_ticks"], int)
+    assert activity["returncode"] == 0
+    assert activity["argv"] == result.command
+    assert activity["context"] == command_record["context"]
 
 
 def test_command_runner_cancellation_terminates_process_group(tmp_path: Path):

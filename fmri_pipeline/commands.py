@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import socket
 import subprocess
 import threading
 import time
@@ -19,7 +20,9 @@ from .runtime import (
     ResourceManager,
     ResourceRequest,
     TelemetryWriter,
+    atomic_write_json,
     sample_process_tree,
+    process_start_ticks,
 )
 
 
@@ -74,6 +77,8 @@ class CommandRunner:
         context: Optional[Mapping[str, object]] = None,
         sample_interval_seconds: float = 5.0,
         termination_grace_seconds: float = 10.0,
+        command_level_admission: bool = True,
+        activity_path: Optional[Union[Path, str]] = None,
         _registry: Optional[_ProcessRegistry] = None,
     ):
         self.log_path = Path(log_path)
@@ -94,6 +99,10 @@ class CommandRunner:
         self.context = dict(context or {})
         self.sample_interval_seconds = float(sample_interval_seconds)
         self.termination_grace_seconds = float(termination_grace_seconds)
+        self.command_level_admission = bool(command_level_admission)
+        self.activity_path = (
+            Path(activity_path) if activity_path is not None else None
+        )
         if self.sample_interval_seconds <= 0:
             raise ValueError("sample_interval_seconds must be positive")
         if self.termination_grace_seconds < 0:
@@ -106,6 +115,8 @@ class CommandRunner:
         log_path: Union[Path, str],
         *,
         context: Optional[Mapping[str, object]] = None,
+        command_level_admission: Optional[bool] = None,
+        activity_path: Optional[Union[Path, str]] = None,
     ) -> "CommandRunner":
         merged_context = {**self.context, **dict(context or {})}
         return CommandRunner(
@@ -117,6 +128,16 @@ class CommandRunner:
             context=merged_context,
             sample_interval_seconds=self.sample_interval_seconds,
             termination_grace_seconds=self.termination_grace_seconds,
+            command_level_admission=(
+                self.command_level_admission
+                if command_level_admission is None
+                else command_level_admission
+            ),
+            activity_path=(
+                self.activity_path
+                if activity_path is None
+                else activity_path
+            ),
             _registry=self._registry,
         )
 
@@ -207,12 +228,18 @@ class CommandRunner:
                 owner=f"{owner}:{Path(argv[0]).name}",
                 cancellation=self.cancellation,
             )
-            if self.resources is not None
+            if (
+                self.resources is not None
+                and self.command_level_admission
+            )
             else None
         )
 
         started = time.monotonic()
+        started_at = datetime.now(timezone.utc).isoformat()
         process: Optional[subprocess.Popen] = None
+        activity_record: Optional[Dict[str, object]] = None
+        returncode: Optional[int] = None
         stdout = ""
         stderr = ""
         peak_rss = 0
@@ -228,6 +255,27 @@ class CommandRunner:
                 start_new_session=True,
             )
             self._registry.add(process)
+            if self.activity_path is not None:
+                start_ticks = process_start_ticks(process.pid)
+                if start_ticks is None and process.poll() is None:
+                    raise RuntimeError(
+                        f"cannot record process identity for PID {process.pid}"
+                    )
+                if start_ticks is not None:
+                    activity_record = {
+                        "schema_version": 1,
+                        "state": "running",
+                        "host": socket.gethostname(),
+                        "pid": process.pid,
+                        "process_group": process.pid,
+                        "start_ticks": start_ticks,
+                        "argv": argv,
+                        "cwd": str(cwd) if cwd else None,
+                        "started_at": started_at,
+                        "context": {**self.context, **command_context},
+                        "resource_request": request.as_dict(),
+                    }
+                    atomic_write_json(self.activity_path, activity_record)
             peak_rss = max(
                 peak_rss,
                 self._emit_sample(process, argv, request, command_context),
@@ -254,12 +302,43 @@ class CommandRunner:
                         )
                         next_sample = now + self.sample_interval_seconds
             returncode = int(process.returncode)
+        except BaseException:
+            if process is not None and process.poll() is None:
+                self._terminate_process(
+                    process, self.termination_grace_seconds
+                )
+            raise
         finally:
             elapsed = time.monotonic() - started
             if process is not None:
                 self._registry.remove(process)
-            if lease is not None:
-                lease.release()
+            try:
+                if activity_record is not None and process is not None:
+                    observed_returncode = process.poll()
+                    final_returncode = (
+                        int(observed_returncode)
+                        if observed_returncode is not None
+                        else returncode
+                    )
+                    final_state = (
+                        "cancelled"
+                        if cancelled or self.cancellation.cancelled
+                        else "completed"
+                        if final_returncode == 0
+                        else "failed"
+                    )
+                    atomic_write_json(
+                        self.activity_path,
+                        {
+                            **activity_record,
+                            "state": final_state,
+                            "returncode": final_returncode,
+                            "finished_at": datetime.now(timezone.utc).isoformat(),
+                        },
+                    )
+            finally:
+                if lease is not None:
+                    lease.release()
 
         record = {
             "timestamp": datetime.now(timezone.utc).isoformat(),

@@ -1,5 +1,8 @@
 import json
 import shutil
+import socket
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -16,8 +19,13 @@ from fmri_pipeline.preprocess_batch import (
     BatchPreprocessCoordinator,
     run_preprocess_sessions,
 )
-from fmri_pipeline.plans import ImmutablePlanError
-from fmri_pipeline.runtime import SubjectWorkdirLock, SystemResources
+from fmri_pipeline.plans import ImmutablePlanError, task_signature
+from fmri_pipeline.runtime import (
+    SubjectWorkdirLock,
+    SystemResources,
+    atomic_write_json,
+    process_start_ticks,
+)
 from fmri_pipeline.state import StateStore
 from test_config import minimal_config
 
@@ -235,18 +243,26 @@ def _batch(tmp_path: Path, run_counts=(3, 2, 2)) -> Path:
 
 def _write_run_outputs(task) -> dict:
     outputs = [Path(value) for value in task["expected_outputs"]]
-    outputs[0].parent.mkdir(parents=True, exist_ok=True)
-    outputs[0].write_text("0 0 0 0 0 0\n", encoding="utf-8")
-    _image(outputs[1], volumes=1)
-    _image(outputs[2])
-    _image(outputs[3])
-    _image(outputs[4], volumes=1)
-    _image(outputs[5])
-    (outputs[0].parent / "slice_timing_fraction.txt").write_text(
-        "0.0\n0.5\n", encoding="utf-8"
-    )
+    phase = str(task["phase"])
+    if phase == "epi_ready":
+        timing, mc, motion, mean, warp, one_volume = outputs
+        timing.parent.mkdir(parents=True, exist_ok=True)
+        timing.write_text("0.0\n0.5\n", encoding="utf-8")
+        _image(mc)
+        motion.write_text(
+            "0 0 0 0 0 0\n" * 3,
+            encoding="utf-8",
+        )
+        _image(mean, volumes=1)
+        _image(warp, volumes=1)
+        _image(one_volume, volumes=1)
+    elif phase in {"applywarp", "downsample"}:
+        _image(outputs[0])
+    else:
+        raise AssertionError(f"unexpected run phase: {phase}")
     return {
         "run": task["run"],
+        "phase": phase,
         "outputs": outputs,
         "validation": {"valid": True},
         "recovered_existing_output": False,
@@ -272,44 +288,79 @@ def test_cross_session_queue_rolls_refills_and_resumes(
     active = 0
     peak = 0
     events = []
-    registration_complete = threading.Event()
     run03_started = threading.Event()
+    later_epi_started = threading.Event()
 
     def run_worker(task):
         nonlocal active, peak
+        phase = str(task["phase"])
         with lock:
             active += 1
             peak = max(peak, active)
-            events.append(("start", task["session"], task["run"], time.monotonic()))
-        if task["session"] != "ses-01":
-            assert registration_complete.is_set()
-        if task["session"] == "ses-01" and task["run"] == "01":
-            time.sleep(0.02)
-        elif task["session"] == "ses-01" and task["run"] == "02":
-            if not run03_started.wait(timeout=2):
-                raise AssertionError("run-03 did not refill the available slot")
-        else:
-            if task["session"] == "ses-01" and task["run"] == "03":
-                run03_started.set()
-            time.sleep(0.03)
-        result = _write_run_outputs(task)
-        with lock:
-            events.append(("end", task["session"], task["run"], time.monotonic()))
-            active -= 1
-        return result
+            events.append(
+                (
+                    "start",
+                    task["session"],
+                    task["run"],
+                    phase,
+                    time.monotonic(),
+                )
+            )
+        try:
+            if phase == "epi_ready":
+                if task["session"] != "ses-01":
+                    later_epi_started.set()
+                if task["session"] == "ses-01" and task["run"] == "01":
+                    time.sleep(0.02)
+                elif task["session"] == "ses-01" and task["run"] == "02":
+                    if not run03_started.wait(timeout=2):
+                        raise AssertionError(
+                            "run-03 did not refill the available slot"
+                        )
+                elif task["session"] == "ses-01" and task["run"] == "03":
+                    run03_started.set()
+                    time.sleep(0.03)
+                else:
+                    time.sleep(0.01)
+            else:
+                time.sleep(0.002)
+            return _write_run_outputs(task)
+        finally:
+            with lock:
+                events.append(
+                    (
+                        "end",
+                        task["session"],
+                        task["run"],
+                        phase,
+                        time.monotonic(),
+                    )
+                )
+                active -= 1
 
     def registration_worker(task):
+        if not later_epi_started.wait(timeout=2):
+            raise AssertionError(
+                "later-session volume preprocessing waited for registration"
+            )
         result = _write_registration(task)
-        registration_complete.set()
-        events.append(("registration", "ses-01", "01", time.monotonic()))
+        events.append(
+            (
+                "registration",
+                "ses-01",
+                "01",
+                task["phase"],
+                time.monotonic(),
+            )
+        )
         return result
 
     report_refill_states = []
     original_write_report = BatchPreprocessCoordinator._write_report
 
     def assert_refilled_before_report(self, status):
-        run01 = "preprocess_func:sub-01:ses-01:run-01"
-        run03 = "preprocess_func:sub-01:ses-01:run-03"
+        run01 = "preprocess_func:sub-01:ses-01:run-01:downsample"
+        run03 = "preprocess_func:sub-01:ses-01:run-03:epi_ready"
         if self.graph.status(run01) == "completed":
             report_refill_states.append(self.graph.status(run03))
         return original_write_report(self, status)
@@ -333,29 +384,33 @@ def test_cross_session_queue_rolls_refills_and_resumes(
     assert peak == 2
     assert report["resources"]["peak"]["run"] == 2
     starts = {
-        (session, run): timestamp
-        for event, session, run, timestamp in events
+        (session, run, phase): timestamp
+        for event, session, run, phase, timestamp in events
         if event == "start"
     }
     ends = {
-        (session, run): timestamp
-        for event, session, run, timestamp in events
+        (session, run, phase): timestamp
+        for event, session, run, phase, timestamp in events
         if event == "end"
     }
     # run-03 backfills the slot freed by run-01; it does not wait for run-02.
-    assert starts[("ses-01", "03")] < ends[("ses-01", "02")]
+    assert starts[("ses-01", "03", "epi_ready")] < ends[
+        ("ses-01", "02", "epi_ready")
+    ]
     assert report_refill_states
-    assert report_refill_states[0] in {"running", "completed"}
-    registration_time = next(
+    assert report_refill_states[0] in {"ready", "running", "completed"}
+    registration_times = [
         timestamp
-        for event, _, _, timestamp in events
+        for event, _, _, _, timestamp in events
         if event == "registration"
+    ]
+    later_start = min(
+        timestamp
+        for (session, _, phase), timestamp in starts.items()
+        if session != "ses-01" and phase == "epi_ready"
     )
-    assert all(
-        timestamp >= registration_time
-        for (session, _), timestamp in starts.items()
-        if session != "ses-01"
-    )
+    assert registration_times
+    assert later_start <= min(registration_times)
     assert [item["session"] for item in report["sessions"]] == [
         "ses-01",
         "ses-02",
@@ -377,6 +432,144 @@ def test_cross_session_queue_rolls_refills_and_resumes(
         len(session["completed_runs"]) > 0
         for session in resumed["sessions"]
     )
+
+
+def test_resume_adopts_matching_orphan_before_retry(tmp_path: Path):
+    batch = _batch(tmp_path, run_counts=(1, 1))
+    payload = yaml.safe_load(batch.read_text(encoding="utf-8"))
+    payload["batch_execution"]["max_attempts"] = 2
+    batch.write_text(
+        yaml.safe_dump(payload, sort_keys=False),
+        encoding="utf-8",
+    )
+    target = ("ses-02", "01", "applywarp")
+    release_path = tmp_path / "release-orphan"
+    orphan = None
+    activity_path = None
+    failed_once = False
+
+    def first_worker(task):
+        nonlocal orphan, activity_path, failed_once
+        identity = (task["session"], task["run"], task["phase"])
+        if identity != target or failed_once:
+            return _write_run_outputs(task)
+        failed_once = True
+        argv = [
+            sys.executable,
+            "-c",
+            (
+                "import pathlib,sys,time\n"
+                "path = pathlib.Path(sys.argv[1])\n"
+                "while not path.exists():\n"
+                "    time.sleep(0.02)\n"
+            ),
+            str(release_path),
+        ]
+        orphan = subprocess.Popen(argv, start_new_session=True)
+        deadline = time.monotonic() + 2
+        start_ticks = process_start_ticks(orphan.pid)
+        while start_ticks is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+            start_ticks = process_start_ticks(orphan.pid)
+        assert start_ticks is not None
+        plan = json.loads(
+            batch.with_name("batch_preprocess_plan.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        signature = task_signature(plan["plan_id"], task)
+        activity_path = (
+            batch.parent
+            / "logs"
+            / "batch_task_runtime"
+            / "activity"
+            / f"{signature}.json"
+        )
+        atomic_write_json(
+            activity_path,
+            {
+                "schema_version": 1,
+                "state": "running",
+                "host": socket.gethostname(),
+                "pid": orphan.pid,
+                "process_group": orphan.pid,
+                "start_ticks": start_ticks,
+                "argv": argv,
+                "cwd": None,
+                "context": {
+                    "plan_id": plan["plan_id"],
+                    "task_id": task["task_id"],
+                    "task_signature": signature,
+                },
+                "resource_request": task["resource_policy"],
+            },
+        )
+        raise RuntimeError("synthetic coordinator loss during applywarp")
+
+    first = run_preprocess_sessions(
+        batch,
+        skip_prepare=True,
+        system_resources=_system(),
+        run_worker=first_worker,
+        registration_worker=_write_registration,
+    )
+    assert first["valid"] is False
+    assert orphan is not None and orphan.poll() is None
+    assert activity_path is not None and activity_path.is_file()
+
+    adoption_seen = threading.Event()
+
+    def release_after_adoption():
+        telemetry = batch.parent / "logs" / "batch_preprocess_telemetry.jsonl"
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                contents = telemetry.read_text(encoding="utf-8")
+            except OSError:
+                contents = ""
+            if '"event": "orphan_command_adopted"' in contents:
+                adoption_seen.set()
+                break
+            time.sleep(0.01)
+        release_path.write_text("release\n", encoding="utf-8")
+
+    release_thread = threading.Thread(target=release_after_adoption)
+    release_thread.start()
+
+    def resumed_worker(task):
+        identity = (task["session"], task["run"], task["phase"])
+        if identity == target:
+            assert orphan.poll() is not None
+        return _write_run_outputs(task)
+
+    try:
+        resumed = run_preprocess_sessions(
+            batch,
+            skip_prepare=True,
+            retry_failed=True,
+            system_resources=_system(),
+            run_worker=resumed_worker,
+            registration_worker=_write_registration,
+        )
+    finally:
+        release_path.write_text("release\n", encoding="utf-8")
+        release_thread.join(timeout=6)
+        if orphan.poll() is None:
+            orphan.terminate()
+        orphan.wait(timeout=2)
+
+    assert resumed["valid"] is True, resumed
+    assert adoption_seen.is_set()
+    target_task = next(
+        task
+        for task in resumed["tasks"]
+        if task["task_id"]
+        == "preprocess_func:sub-01:ses-02:run-01:applywarp"
+    )
+    assert target_task["result"]["adopted_orphan"]["pid"] == orphan.pid
+    receipt = Path(target_task["result"]["receipt"])
+    assert receipt.is_file()
+    assert json.loads(receipt.read_text(encoding="utf-8"))["state"] == "completed"
 
 
 def test_ordinary_run_failure_does_not_stop_independent_session(tmp_path: Path):
@@ -405,12 +598,15 @@ def test_ordinary_run_failure_does_not_stop_independent_session(tmp_path: Path):
     assert sessions["ses-03"]["completed_runs"] == ["01"]
 
 
-def test_registration_failure_blocks_later_sessions_only(tmp_path: Path):
+def test_registration_failure_does_not_block_later_volume_sessions(
+    tmp_path: Path,
+):
     batch = _batch(tmp_path, run_counts=(2, 1, 1))
     started = []
 
     def run_worker(task):
-        started.append((task["session"], task["run"]))
+        if task["phase"] == "epi_ready":
+            started.append((task["session"], task["run"]))
         return _write_run_outputs(task)
 
     def fail_registration(_task):
@@ -425,11 +621,23 @@ def test_registration_failure_blocks_later_sessions_only(tmp_path: Path):
     )
 
     assert report["valid"] is False
-    assert started == [("ses-01", "01"), ("ses-01", "02")]
+    assert set(started) == {
+        ("ses-01", "01"),
+        ("ses-01", "02"),
+        ("ses-02", "01"),
+        ("ses-03", "01"),
+    }
     sessions = {item["session"]: item for item in report["sessions"]}
     assert sessions["ses-01"]["completed_runs"] == ["01", "02"]
-    assert sessions["ses-02"]["blocked_runs"] == ["01"]
-    assert sessions["ses-03"]["blocked_runs"] == ["01"]
+    assert sessions["ses-02"]["completed_runs"] == ["01"]
+    assert sessions["ses-03"]["completed_runs"] == ["01"]
+    registration_tasks = [
+        task
+        for task in report["tasks"]
+        if task["task_type"] in preprocess_batch_module.REGISTRATION_TASK_TYPES
+    ]
+    assert registration_tasks
+    assert all(task["status"] == "failed" for task in registration_tasks)
 
 
 def test_preparation_is_locked_bounded_and_releases_runs_incrementally(tmp_path: Path):
@@ -593,7 +801,9 @@ def test_preparation_workers_are_stateless_and_plan_precedes_bids(
         batch.with_name("batch_preprocess_plan.json").read_text(encoding="utf-8")
     )
     run_tasks = [
-        task for task in plan["tasks"] if task["task_type"] == "preprocess_run"
+        task
+        for task in plan["tasks"]
+        if task["task_type"] == "preprocess_run_epi"
     ]
     assert run_tasks
     assert all(not Path(task["bold"]).exists() for task in run_tasks)
@@ -801,3 +1011,105 @@ def test_plan_drift_is_rejected_before_any_preparation(tmp_path: Path):
         )
 
     assert not prepare_called
+
+
+def test_changed_run_phase_invalidates_only_downstream_phases(
+    tmp_path: Path,
+):
+    batch = _batch(tmp_path, run_counts=(1, 1))
+    initial = run_preprocess_sessions(
+        batch,
+        skip_prepare=True,
+        system_resources=_system(),
+        run_worker=_write_run_outputs,
+        registration_worker=_write_registration,
+    )
+    assert initial["valid"] is True
+
+    apply_task = next(
+        task
+        for task in initial["tasks"]
+        if task["session"] == "ses-02"
+        and task["run"] == "01"
+        and task["phase"] == "applywarp"
+    )
+    downsample_task = next(
+        task
+        for task in initial["tasks"]
+        if task["session"] == "ses-02"
+        and task["run"] == "01"
+        and task["phase"] == "downsample"
+    )
+    apply_output = Path(apply_task["result"]["outputs"][0])
+    downsample_output = Path(downsample_task["result"]["outputs"][0])
+    time.sleep(0.001)
+    apply_output.touch()
+
+    executed = []
+
+    def resumed_worker(task):
+        executed.append((task["session"], task["run"], task["phase"]))
+        return _write_run_outputs(task)
+
+    def unexpected_registration(_task):
+        raise AssertionError("unchanged registration must not rerun")
+
+    resumed = run_preprocess_sessions(
+        batch,
+        skip_prepare=True,
+        system_resources=_system(),
+        run_worker=resumed_worker,
+        registration_worker=unexpected_registration,
+    )
+
+    assert resumed["valid"] is True
+    assert executed == [
+        ("ses-02", "01", "applywarp"),
+        ("ses-02", "01", "downsample"),
+    ]
+    assert list(
+        apply_output.parent.glob(f"{apply_output.name}.invalid-*")
+    )
+    assert list(
+        downsample_output.parent.glob(
+            f"{downsample_output.name}.invalid-*"
+        )
+    )
+
+
+def test_volatile_system_usage_does_not_change_frozen_plan(tmp_path: Path):
+    batch = _batch(tmp_path, run_counts=(1, 1))
+    initial = run_preprocess_sessions(
+        batch,
+        skip_prepare=True,
+        system_resources=_system(),
+        run_worker=_write_run_outputs,
+        registration_worker=_write_registration,
+    )
+    assert initial["valid"] is True
+    initial_plan_id = initial["plan_id"]
+
+    changed_usage = SystemResources(
+        logical_cpus=8,
+        affinity_cpus=8,
+        host_memory_gb=128,
+        host_available_memory_gb=88,
+        cgroup_memory_limit_gb=None,
+        cgroup_memory_current_gb=40,
+        effective_available_memory_gb=88,
+    )
+
+    def unexpected(_task):
+        raise AssertionError("completed task must not rerun")
+
+    resumed = run_preprocess_sessions(
+        batch,
+        skip_prepare=True,
+        system_resources=changed_usage,
+        run_worker=unexpected,
+        registration_worker=unexpected,
+    )
+
+    assert resumed["valid"] is True
+    assert resumed["plan_id"] == initial_plan_id
+    assert resumed["resources"]["system"]["host_available_memory_gb"] == 88

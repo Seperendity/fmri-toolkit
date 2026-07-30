@@ -19,6 +19,14 @@ Implementation status as of 2026-07-30:
 
 - preprocessing, runtime/state support, the rolling coordinator, and both GLM
   modes are implemented on `feat/cross-session-dynamic-queue`;
+- preprocessing runs are durable `epi_ready`, `applywarp`, and `downsample`
+  phases; native and downsampled registration are separate milestones;
+- later-session volume preprocessing depends on shared anatomy and its own
+  field map, not on registration; registration remains mandatory before surface
+  projection and for a valid complete batch;
+- commands publish durable PID/start-time activity records and validated tasks
+  publish receipts, so a restarted coordinator waits for a matching live orphan
+  before it validates outputs or retries the task;
 - the full automated test suite passes;
 - preparation recovery verifies recorded output stats and semantically validates
   anatomy and field-map images plus three-dimensional FreeSurfer brainmask and
@@ -31,8 +39,8 @@ Implementation status as of 2026-07-30:
   `sub04-20260723` validation: shape `(81, 224, 1701)`, 5103 trials, nine
   sessions with run counts `[9, 12, 10, 9, 9, 9, 8, 6, 9]`, SHA-256
   `b93b0e8fe67625bfbc9524f12d5fb8ac14965f524db96bd5ffbbb87a9ee0b234`;
-- real-data numerical equivalence and resource calibration remain Step 7 rollout
-  work and are intentionally not represented as timing-sensitive CI tests.
+- real-data numerical equivalence and continued telemetry calibration remain
+  Step 7 rollout work and are not represented as timing-sensitive CI tests.
 
 ## Goals
 
@@ -65,8 +73,9 @@ Build a batch-level, resource-aware coordinator that:
 - Host-visible logical CPUs: 96.
 - Host memory: approximately 1.1 TiB.
 - Available memory during the sub-04 run: approximately 922 GiB.
-- One `applywarp` used approximately 25 GiB RSS and one logical CPU.
-- Eight concurrent `applywarp` processes used approximately 200 GiB.
+- Three live sub-04 `applywarp` processes on 2026-07-30 each used approximately
+  35.2 GiB RSS and one logical CPU, approximately 105.7 GiB in aggregate.
+- The default reservation therefore includes headroom above this observation.
 - `execution.max_memory_gb` is recorded but is not a runtime limit.
 - Batch planning currently creates session-private BIDS roots, logs, QC
   directories, and state databases. Only the subject preprocessing tree and
@@ -83,7 +92,7 @@ batch_execution:
   max_run_workers: 10
   max_heavy_workers: 10
   max_io_workers: 6
-  applywarp_memory_gb: 32
+  applywarp_memory_gb: 48
   memory_budget_gb: 600
   memory_reserve_gb: 300
   glm_session_workers: 2
@@ -103,7 +112,8 @@ value of 10 therefore never creates 10 run workers inside a smaller cpuset.
 The effective memory admission limit is the stricter of the configured memory
 budget and available host/cgroup memory minus the configured reserve. Preflight
 must fail instead of waiting forever when one task estimate cannot fit. The
-initial 32 GiB `applywarp` reservation must be recalibrated from telemetry.
+default `applywarp` reservation is 48 GiB after observing approximately 35.2 GiB
+RSS per process; telemetry remains the source for future calibration.
 
 ## Immutable Execution Plans
 
@@ -124,8 +134,12 @@ Write `batch_preprocess_plan.json` atomically before dispatch. It contains:
   paths as planned outputs, not as pre-existing input identities;
 - exact output ownership for shared and session-private files;
 - task dependency edges;
-- resolved resource limits and CLI overrides;
+- configured batch-execution policy and CLI overrides;
 - implementation and toolchain fingerprints.
+
+Volatile observations such as `MemAvailable`, cgroup current use, CPU affinity,
+and effective limits are resolved on every launch and written to the runtime
+report. They are deliberately excluded from the content-addressed plan identity.
 
 Resume reuses the same plan. Config drift, changed run selection, or newly added
 sessions require a new plan and must not silently mutate an existing execution.
@@ -153,39 +167,40 @@ frozen plan under subject lock
         |
         +-> prepare_shared_anatomy
                  |
-                 +-> prepare_session_fieldmap:ses-01
+                 +-> prepare_session_fieldmap:<session>
                  |        |
-                 |        +-> every ses-01 preprocess_run
-                 |                 |
-                 |                 +-> ses-01/run-01
+                 |        +-> run:epi_ready -> run:applywarp -> run:downsample
+                 |                                            |
+                 |                                            +-> session final
                  |
-                 +-> freesurfer_prepare ------------------+
-                 |                                        |
-                 +-> prepare_session_fieldmap:later       |
-                      conversion/validation/audit + fmap   |
-                                                          |
-ses-01/run-01 + freesurfer_prepare -----------------------+
-                                                          |
-                                                          +-> shared registration
+                 +-> freesurfer_prepare
 
-shared registration + one later-session fieldmap
+ses-01/run-01:epi_ready + freesurfer_prepare
         |
-        +-> that session's eligible preprocess_run tasks
+        +-> prepare_native_registration
 
-all selected runs for one requested session
+ses-01/run-01:downsample + freesurfer_prepare
         |
-        +-> finalize_preprocess_session
+        +-> prepare_downsampled_registration
+
+native + downsampled registration
+        |
+        +-> later surface projection (not later volume preprocessing)
 ```
 
-`ses-01/run-01` is the first admitted preprocessing run because it is on the
-shared-registration critical path. Other `ses-01` runs may execute while
-registration is prepared.
+`ses-01/run-01:epi_ready` is admitted with critical priority because it opens
+the native-registration path. Other `ses-01` runs and prepared later-session
+runs may execute while either registration milestone is pending.
 
-Later-session functional preprocessing commands do not consume registration
-directly; surface projection does. The first delivery retains the existing
-registration-before-later-session-preprocessing barrier as a compatibility
-policy. Relaxing it requires a separate equivalence benchmark and protocol
-decision.
+Native registration consumes the existing one-volume `epi_reg` output;
+downsampled registration consumes the final downsampled 4D image. This split
+changes task boundaries only and deliberately preserves the existing `epi_reg`
+prefix, final `applywarp` target, registration filenames, and command arguments.
+
+Later-session volume preprocessing becomes ready after shared anatomy and its
+own field map. It does not wait for registration. Surface projection still
+requires registration, and a registration failure leaves completed volume
+outputs intact but makes the complete batch report invalid.
 
 FreeSurfer preparation is subject-level: `existing` validates geometry once,
 `recon_all` permits exactly one writer, and later tasks consume the result as
@@ -196,7 +211,7 @@ After shared anatomy completes, the two-worker preparation pool prioritizes the
 `ses-01` field map and FreeSurfer, then admits later sessions chronologically.
 `ses-01` runs start as soon as their field map is ready while FreeSurfer and
 later-session preparation continue. Each later session joins the global run
-queue immediately after its own field map and shared registration are ready.
+queue immediately after its own field map is ready.
 
 ## Conversion And Validation
 
@@ -214,32 +229,34 @@ required for the dynamic run queue.
 
 ## Global Dynamic Run Queue
 
-Extract nested `preprocess_func.process_run` into a reusable `preprocess_run`
-task. The existing `preprocess_func` remains a single-session compatibility
-wrapper.
+`preprocess_run` is a reusable run task with `complete`, `epi_ready`, `applywarp`,
+and `downsample` modes. The existing `preprocess_func` remains the single-session
+compatibility wrapper, and its `complete` mode preserves the exact legacy
+command sequence and output names.
 
-The batch coordinator calls `preprocess_run` directly. It must not launch
-multiple session-level executors because nested `max_parallel_runs` values would
-multiply global concurrency.
+The batch coordinator dispatches phase tasks directly. It never launches
+multiple session-level executors, because nested `max_parallel_runs` values
+would multiply global concurrency.
 
 Scheduling rules:
 
-- blocked tasks stay outside the executor and consume no worker slots;
-- at most `max_run_workers` run tasks are submitted or running;
+- dependency-blocked and resource-deferred phases stay outside the executor;
+- at most `max_run_workers` run phases are submitted or running;
 - one replacement is dispatched immediately after any future resolves;
 - select sessions with stable chronological round-robin fairness;
-- preserve ascending run order within a session;
-- prioritize shared prerequisites and `ses-01/run-01`;
+- preserve phase dependencies and ascending run order within a session;
+- prioritize shared prerequisites and `ses-01/run-01:epi_ready`;
 - prevent starvation when sessions become ready at different times;
-- record why a pending task cannot run;
+- record dependency and resource wait reasons;
+- hold a resource lease for the full phase, including orphan adoption;
 - serialize only shared writers, not unrelated session work.
 
 Run task payloads contain:
 
 ```text
-plan_id, task_id, subject, session, run, config snapshot,
-input BOLD and sidecar, prerequisite task IDs, output paths,
-attempt, cancellation token, and command-level resource policy
+plan_id, task_id, task_signature, subject, session, run, phase,
+input BOLD and sidecar, prerequisite task IDs, phase-owned output paths,
+attempt, cancellation token, resource policy, activity path, and receipt path
 ```
 
 The reproducibility contract covers the frozen plan and scientific outputs, not
@@ -247,18 +264,21 @@ an identical wall-clock start order across machines.
 
 ## Resource Admission And Telemetry
 
-A run changes resource class while it executes. Admission belongs at command
-boundaries, not as one fixed class on a run queue item.
+A run changes resource class while it executes. Each batch run is split into
+scheduler-visible phases so admission occurs before executor submission, not in
+an already occupied worker.
 
-Use one resource manager with atomic admission decisions. Do not acquire
-independent semaphores in different orders.
+The coordinator uses one resource manager for atomic admission. A phase that
+cannot be admitted remains in the global queue. Centrally leased run phases
+disable duplicate command-level admission; preparation, registration, and the
+standalone compatibility wrapper retain command-level admission where needed.
 
-| Class | Commands | Initial accounting |
+| Class | Commands | Phase accounting |
 |---|---|---|
 | light | metadata and small-file validation | prepare token |
 | cpu | `slicetimer`, `mcflirt`, `epi_reg` | run token |
-| heavy | `applywarp` | run, heavy, IO tokens and 32 GiB |
-| io-heavy | `mri_convert` | run, heavy, IO tokens and measured memory |
+| heavy | `applywarp` | run, heavy, IO tokens and 48 GiB |
+| io-heavy | `mri_convert` | run, heavy, IO tokens and 8 GiB |
 | shared | anatomy, FreeSurfer, registration writers | subject lock |
 
 Admission jointly enforces run, heavy, IO, reserved-memory, system/cgroup
@@ -269,8 +289,9 @@ reserve, and shutdown state. Account for library thread variables including
 Telemetry is runtime foundation work, not a final optional step:
 
 - sample each child process tree every five seconds;
-- record PID identity, CPU, RSS, IO, command, session, run, and held tokens;
+- record PID identity, CPU, RSS, IO, argv, session, run, phase, and held tokens;
 - send samples through one writer instead of concurrent JSONL appends;
+- atomically publish current-command activity per task for crash recovery;
 - summarize peaks and percentiles in QC;
 - retain estimated versus observed memory for recalibration.
 
@@ -294,8 +315,12 @@ Stable task IDs include:
 ```text
 prepare_shared_anatomy:<subject>
 prepare_session_fieldmap:<subject>:<session>
-preprocess_func:<subject>:<session>:run-<run>
-prepare_shared_registration:<subject>
+freesurfer_prepare:<subject>
+preprocess_func:<subject>:<session>:run-<run>:epi_ready
+preprocess_func:<subject>:<session>:run-<run>:applywarp
+preprocess_func:<subject>:<session>:run-<run>:downsample
+prepare_native_registration:<subject>
+prepare_downsampled_registration:<subject>
 preprocess_func:<subject>:<session>
 ```
 
@@ -311,12 +336,25 @@ prerequisite failed.
 
 Task signatures derive from the frozen plan. The plan hashes configs, run
 manifests, implementation, and toolchain state; inventories raw source files;
-and records generated BIDS/prerequisite paths as planned outputs. Completed-run
-recovery requires both recorded output stats and semantic NIfTI/sidecar
-validation. Preparation recovery has the same recorded-stat requirement, loads
-every anatomy/field-map image, and validates a three-dimensional FreeSurfer
-brainmask plus surface geometry. Changed or invalid task-owned artifacts are
-quarantined before rebuilding rather than trusted by presence or nonzero size.
+and records generated BIDS/prerequisite paths as planned outputs.
+
+Every managed command atomically publishes its host, PID, kernel start ticks,
+exact argv, task ID, and task signature. After semantic output validation, the
+worker writes an atomic task receipt containing the exact output list, sizes,
+and nanosecond mtimes before returning to the coordinator. Only the coordinator
+then records completion in SQLite.
+
+Recovery of committed state checks recorded output stats and semantic
+NIfTI/sidecar validation. Preparation recovery loads every anatomy/field-map
+image and validates a three-dimensional FreeSurfer brainmask plus surface
+geometry. A valid uncommitted phase output can be recovered after the crash
+window; receipt verification is reported when an exact receipt is present.
+Changed or invalid task-owned artifacts are quarantined before rebuilding rather
+than trusted by presence or nonzero size.
+
+When a committed run or registration phase changes, that phase and only its
+transitive DAG descendants are invalidated; valid ancestor phases remain
+reusable.
 
 Before committing a run or preparation task:
 
@@ -326,7 +364,8 @@ Before committing a run or preparation task:
 - validate FreeSurfer coordinate/face topology for required surfaces;
 - atomically promote or mark the completed output set;
 - remove or quarantine only task-owned partial outputs on retry;
-- record semantic validation in task state.
+- write the task receipt atomically before the worker returns;
+- let only the coordinator record semantic validation and completion in SQLite.
 
 The aggregate `preprocess_func` record completes only after every selected run
 validates.
@@ -344,6 +383,13 @@ Refactor `CommandRunner` from uninterruptible `subprocess.run` to managed
 - write state and reports atomically before exit.
 
 Future cancellation alone is not child-process cancellation.
+
+On restart, the coordinator adopts only a same-host activity record whose PID,
+kernel start ticks, exact argv, plan ID, task ID, and signature still match. It
+waits without launching a duplicate, then validates the phase or retries it.
+Commands started by an older build before activity records existed cannot be
+adopted automatically: they may finish their current command, but they cannot
+advance the new DAG or update coordinator state.
 
 Use filesystem locks containing host, PID, plan ID, and start time. The
 preprocessing lock rejects two coordinators targeting the same subject workdir.
@@ -366,8 +412,9 @@ state.
 - A failed ordinary run blocks its session aggregate and downstream GLM.
 - Independent runs and sessions continue filling slots.
 - Shared-anatomy failure blocks every dependent task.
-- Shared-registration failure blocks later-session tasks under the initial
-  compatibility policy.
+- Shared-registration failure does not roll back or block later volume phases,
+  but leaves surface projection unavailable and makes the complete batch report
+  invalid.
 - `--fail-fast` stops new dispatch and drains or cancels active work.
 - Default `max_attempts` is 1.
 - Automatic retry is limited to explicitly classified transient resource or
@@ -468,8 +515,9 @@ fmri-agent run-glm-cross-session \
   --profile sub04-20260723
 ```
 
-CLI overrides take precedence over batch defaults. Resolved values are stored in
-the immutable plan.
+CLI overrides take precedence over batch defaults. The configured policy is
+stored in the immutable plan; volatile observations and effective live limits
+are stored only in runtime reports.
 
 ## Implementation Checklist
 
@@ -486,7 +534,9 @@ the immutable plan.
 Files: `fmri_pipeline/stages.py`, `tests/test_stages.py`.
 
 - [x] Extract `preprocess_run` without changing commands or outputs.
-- [x] Extract `prepare_shared_registration` from `ses-01/run-01`.
+- [x] Split batch runs into durable `epi_ready`, `applywarp`, and `downsample` phases.
+- [x] Split native and downsampled registration milestones from `ses-01/run-01`.
+- [x] Preserve legacy output filenames, command arguments, and complete-mode order.
 - [x] Separate shared anatomy from session field-map ownership.
 - [x] Retain the single-session `preprocess_func` wrapper.
 - [x] Always use unique per-run command logs.
@@ -498,7 +548,8 @@ Files: `fmri_pipeline/stages.py`, `tests/test_stages.py`.
 Files: `fmri_pipeline/commands.py`, new runtime/resource module, tests.
 
 - [x] Add managed process groups and cancellation.
-- [x] Add atomic resource admission.
+- [x] Add atomic resource admission before run-phase executor submission.
+- [x] Keep resource-deferred phases outside the executor.
 - [x] Add cgroup/affinity-aware discovery.
 - [x] Add coordinator-owned telemetry.
 - [x] Reject impossible budgets during preflight.
@@ -513,15 +564,18 @@ Files: `fmri_pipeline/state.py`, stage/state tests.
 - [x] Recover stale running tasks as interrupted/stale.
 - [x] Add atomic JSON/report helpers.
 - [x] Test recovery of an uncommitted running task as interrupted.
+- [x] Publish durable command activity and task completion receipts.
+- [x] Adopt a matching live orphan before validation or retry.
 
 ### Step 4: Add the preprocessing coordinator
 
-Files: `fmri_pipeline/batch.py`, new scheduler module,
-`fmri_pipeline/orchestrator.py`, `fmri_pipeline/cli.py`, tests.
+Files: `fmri_pipeline/preprocess_batch.py`, `fmri_pipeline/scheduler.py`,
+`fmri_pipeline/cli.py`, tests.
 
 - [x] Persist the immutable preprocessing plan.
 - [x] Add subject/workdir locking.
 - [x] Implement explicit prerequisites and round-robin scheduling.
+- [x] Let later-session volume phases proceed before shared registration.
 - [x] Enforce run, heavy, IO, and memory limits.
 - [x] Prevent nested per-session executors.
 - [x] Aggregate run results into session records.
@@ -563,7 +617,8 @@ Files: `fmri_pipeline/batch.py`, new scheduler module,
 - [x] All ready sessions contribute even with two prepare workers.
 - [x] Different readiness times do not cause starvation.
 - [x] `ses-01/run-01` receives critical-path priority.
-- [x] Shared-registration failure blocks later dependencies.
+- [x] Later-session volume phases can start before registration completes.
+- [x] Registration failure preserves later volume outputs but invalidates the batch.
 - [x] One ordinary run fails while independent sessions continue.
 - [x] Nested executors cannot exceed the global limit.
 - [x] Two coordinators cannot target one workdir.
@@ -579,7 +634,7 @@ Files: `fmri_pipeline/batch.py`, new scheduler module,
 - [x] New sessions do not mutate an existing plan.
 - [x] Config/run drift requires a new plan.
 - [x] Partial/corrupt run and preparation outputs are not reusable.
-- [ ] Crash after output creation recovers safely.
+- [x] Crash/orphan recovery waits without duplicate execution and writes a receipt.
 - [x] Out-of-order completion preserves report order.
 
 ### GLM
@@ -600,7 +655,7 @@ Files: `fmri_pipeline/batch.py`, new scheduler module,
 
 - Plans are immutable and content-addressed.
 - Every ready session can contribute to the run pool.
-- Active run tasks never exceed 10 by default.
+- Active run phases never exceed 10 by default.
 - Resource reservations never exceed resolved limits.
 - Shared artifacts and batch reports have one writer.
 - Worker threads never write SQLite directly.
@@ -645,8 +700,9 @@ subject lock protects runtime outputs; source-tree isolation alone does not.
 
 ## Confirmed Decisions
 
-The recommended choices below were confirmed for this implementation on
-2026-07-29.
+The recommended choices below were confirmed on 2026-07-29; the registration,
+recovery, resource-admission, and output-naming refinements were confirmed on
+2026-07-30.
 
 1. Cross-session design source.
    - Chosen: require one reviewed global design artifact containing design,
@@ -663,22 +719,26 @@ The recommended choices below were confirmed for this implementation on
    - Alternative: explicit exclusions that generate a new plan, never silent
      shrinking.
 4. Registration policy.
-   - Chosen: preserve the current later-session barrier initially, then
-     benchmark a relaxed data-dependency-only policy separately.
+   - Chosen: later-session volume preprocessing waits for shared anatomy and its
+     own field map, not registration. Surface projection still requires both
+     registration milestones; registration failure keeps the batch invalid.
 5. Hemisphere scheduling.
    - Chosen: keep LH and RH sequential until telemetry supports concurrency.
 6. Preparation scheduling.
    - Chosen: preparation is part of the coordinator DAG, uses two workers by
      default, prioritizes the `ses-01` critical path, and releases each later
-     session into the global run queue as soon as its prerequisites are ready.
+     session as soon as shared anatomy and its own field map are ready.
 7. GLM recovery trust.
    - Chosen: trust only schema-2 manifest content identities; quarantine and
      recompute Type-D, design-info, raw, or smoothed outputs on mismatch.
+8. Preprocessing output naming.
+   - Chosen: preserve the existing `epi_reg` prefix, final `applywarp` target,
+     registration filenames, and command arguments; only task boundaries change.
 
 ## Deferred Decisions
 
 - Shared BIDS staging and atomic merge.
 - Hard cgroup enforcement versus admission-only memory control.
-- Relaxing the compatibility registration barrier.
+- Real-data numerical equivalence for the relaxed volume scheduling policy.
 - Concurrent hemispheres after benchmark evidence.
 - External scheduler support.

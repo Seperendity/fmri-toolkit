@@ -211,7 +211,7 @@ class ResourceLimits:
     max_io_workers: int = 6
     memory_budget_gb: float = 600.0
     memory_reserve_gb: float = 300.0
-    applywarp_memory_gb: float = 32.0
+    applywarp_memory_gb: float = 48.0
     mri_convert_memory_gb: float = 8.0
     effective_memory_budget_gb: float = 600.0
 
@@ -221,7 +221,7 @@ DEFAULT_BATCH_EXECUTION = {
     "max_run_workers": 10,
     "max_heavy_workers": 10,
     "max_io_workers": 6,
-    "applywarp_memory_gb": 32.0,
+    "applywarp_memory_gb": 48.0,
     "mri_convert_memory_gb": 8.0,
     "memory_budget_gb": 600.0,
     "memory_reserve_gb": 300.0,
@@ -391,6 +391,36 @@ class ResourceManager:
             return "reserved_memory"
         return None
 
+    def _allocate(
+        self, request: ResourceRequest, owner: str
+    ) -> ResourceLease:
+        self._waiting.pop(owner, None)
+        self._used_run += request.run
+        self._used_heavy += request.heavy
+        self._used_io += request.io
+        self._used_memory_gb += request.memory_gb
+        self._peak["run"] = max(self._peak["run"], self._used_run)
+        self._peak["heavy"] = max(self._peak["heavy"], self._used_heavy)
+        self._peak["io"] = max(self._peak["io"], self._used_io)
+        self._peak["memory_gb"] = max(
+            self._peak["memory_gb"], self._used_memory_gb
+        )
+        return ResourceLease(self, request, owner)
+
+    def try_acquire(
+        self, request: ResourceRequest, *, owner: str
+    ) -> Optional[ResourceLease]:
+        """Acquire immediately or return None without occupying a worker."""
+        self.validate_request(request)
+        with self._condition:
+            if self._shutdown:
+                raise CancellationError("resource manager is shutting down")
+            reason = self._wait_reason(request)
+            if reason is not None:
+                self._waiting[owner] = reason
+                return None
+            return self._allocate(request, owner)
+
     def acquire(
         self,
         request: ResourceRequest,
@@ -407,20 +437,7 @@ class ResourceManager:
                     cancellation.check()
                 reason = self._wait_reason(request)
                 if reason is None:
-                    self._waiting.pop(owner, None)
-                    self._used_run += request.run
-                    self._used_heavy += request.heavy
-                    self._used_io += request.io
-                    self._used_memory_gb += request.memory_gb
-                    self._peak["run"] = max(self._peak["run"], self._used_run)
-                    self._peak["heavy"] = max(
-                        self._peak["heavy"], self._used_heavy
-                    )
-                    self._peak["io"] = max(self._peak["io"], self._used_io)
-                    self._peak["memory_gb"] = max(
-                        self._peak["memory_gb"], self._used_memory_gb
-                    )
-                    return ResourceLease(self, request, owner)
+                    return self._allocate(request, owner)
                 self._waiting[owner] = reason
                 self._condition.wait(timeout=0.2)
 
@@ -459,7 +476,7 @@ class ResourceManager:
             }
 
 
-def _process_stat(pid: int) -> Optional[Dict[str, Union[int, float]]]:
+def _process_stat(pid: int) -> Optional[Dict[str, Union[int, float, str]]]:
     root = Path("/proc") / str(pid)
     try:
         stat_text = (root / "stat").read_text(encoding="utf-8")
@@ -486,6 +503,7 @@ def _process_stat(pid: int) -> Optional[Dict[str, Union[int, float]]]:
     ticks = float(os.sysconf("SC_CLK_TCK"))
     return {
         "pid": pid,
+        "state": fields[0],
         "ppid": int(fields[1]),
         "process_group": int(fields[2]),
         "cpu_seconds": (int(fields[11]) + int(fields[12])) / ticks,
@@ -496,8 +514,48 @@ def _process_stat(pid: int) -> Optional[Dict[str, Union[int, float]]]:
     }
 
 
+def process_start_ticks(pid: int) -> Optional[int]:
+    """Read the kernel start-time token used to distinguish PID reuse."""
+    item = _process_stat(int(pid))
+    return int(item["start_ticks"]) if item is not None else None
+
+
+def process_matches(
+    pid: int,
+    start_ticks: int,
+    argv: Optional[Sequence[str]] = None,
+) -> bool:
+    """Return whether a live process still matches a durable command record."""
+    item = _process_stat(int(pid))
+    if (
+        item is None
+        or item.get("state") == "Z"
+        or int(item["start_ticks"]) != int(start_ticks)
+    ):
+        return False
+    if argv is None:
+        return True
+    try:
+        command_line = (
+            Path("/proc")
+            .joinpath(str(pid), "cmdline")
+            .read_bytes()
+            .split(b"\0")
+        )
+        observed = [
+            value.decode("utf-8", errors="surrogateescape")
+            for value in command_line
+            if value
+        ]
+    except OSError:
+        # PID plus kernel start ticks uniquely identify the process even when
+        # procfs command-line access is restricted.
+        return True
+    return observed == [str(value) for value in argv]
+
+
 def sample_process_tree(root_pid: int) -> Dict[str, object]:
-    stats: Dict[int, Dict[str, Union[int, float]]] = {}
+    stats: Dict[int, Dict[str, Union[int, float, str]]] = {}
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
             continue
