@@ -15,6 +15,25 @@ The first delivery target is preprocessing. GLM support must provide both:
 The GLM mode must be selected explicitly and persisted. It must never be inferred
 from available files.
 
+Implementation status as of 2026-07-30:
+
+- preprocessing, runtime/state support, the rolling coordinator, and both GLM
+  modes are implemented on `feat/cross-session-dynamic-queue`;
+- the full automated test suite passes;
+- preparation recovery verifies recorded output stats and semantically validates
+  anatomy and field-map images plus three-dimensional FreeSurfer brainmask and
+  surface geometry, quarantining changed or invalid artifacts before rebuilding
+  them;
+- cross-session GLM holds an output-root lock from manifest initialization
+  through recovery, fitting, smoothing, and export; a contending process exits
+  without overwriting the active writer's batch report;
+- the reviewed sub-04 global design passes both `generic` and
+  `sub04-20260723` validation: shape `(81, 224, 1701)`, 5103 trials, nine
+  sessions with run counts `[9, 12, 10, 9, 9, 9, 8, 6, 9]`, SHA-256
+  `b93b0e8fe67625bfbc9524f12d5fb8ac14965f524db96bd5ffbbb87a9ee0b234`;
+- real-data numerical equivalence and resource calibration remain Step 7 rollout
+  work and are intentionally not represented as timing-sensitive CI tests.
+
 ## Goals
 
 Build a batch-level, resource-aware coordinator that:
@@ -74,8 +93,12 @@ batch_execution:
 These are operational defaults, not scientific protocol constants.
 
 `max_session_prepare_workers` limits conversion, validation, and field-map
-preparation. It must not limit how many sessions can contribute ready runs to
-the global run queue.
+preparation and is enforced by a separate bounded executor. It does not limit
+how many prepared sessions can contribute ready runs to the global run queue.
+The default is two preparation workers.
+
+`max_run_workers` is also clamped to the process CPU affinity. A configured
+value of 10 therefore never creates 10 run workers inside a smaller cpuset.
 
 The effective memory admission limit is the stricter of the configured memory
 budget and available host/cgroup memory minus the configured reserve. Preflight
@@ -95,7 +118,10 @@ Write `batch_preprocess_plan.json` atomically before dispatch. It contains:
 - subject and chronological session order;
 - requested sessions and dependency-only sessions;
 - reviewed selected runs, without auto-shrinking from discovered outputs;
-- config and input fingerprints for every run;
+- content identities for each config and run manifest;
+- a raw source-directory inventory and fingerprint for every included session;
+- deterministic expected BIDS BOLD/sidecar paths and generated prerequisite
+  paths as planned outputs, not as pre-existing input identities;
 - exact output ownership for shared and session-private files;
 - task dependency edges;
 - resolved resource limits and CLI overrides;
@@ -103,6 +129,10 @@ Write `batch_preprocess_plan.json` atomically before dispatch. It contains:
 
 Resume reuses the same plan. Config drift, changed run selection, or newly added
 sessions require a new plan and must not silently mutate an existing execution.
+
+The subject lock is acquired before the plan is written. No preparation task,
+SQLite initialization, conversion, or generated-output mutation may occur until
+the plan has been written or matched against the existing immutable plan.
 
 ### GLM plans
 
@@ -119,25 +149,30 @@ must never be reinterpreted as a session with zero trials or fewer planned runs.
 Dependencies are explicit task edges, not file-polling behavior.
 
 ```text
-ses-01 conversion/validation/audit
+frozen plan under subject lock
         |
         +-> prepare_shared_anatomy
-        |        |
-        |        +-> prepare_ses-01_fieldmap
-        |                  |
-        |                  +-> preprocess ses-01/run-01
-        |                              |
-        |                              +-> prepare_shared_registration
-        |
-other session conversion/validation/audit
-        |
-        +-> prepare_session_fieldmap
+                 |
+                 +-> prepare_session_fieldmap:ses-01
+                 |        |
+                 |        +-> every ses-01 preprocess_run
+                 |                 |
+                 |                 +-> ses-01/run-01
+                 |
+                 +-> freesurfer_prepare ------------------+
+                 |                                        |
+                 +-> prepare_session_fieldmap:later       |
+                      conversion/validation/audit + fmap   |
+                                                          |
+ses-01/run-01 + freesurfer_prepare -----------------------+
+                                                          |
+                                                          +-> shared registration
 
-shared registration + session fieldmap
+shared registration + one later-session fieldmap
         |
-        +-> every eligible later-session preprocess_run task
+        +-> that session's eligible preprocess_run tasks
 
-all selected runs for one session
+all selected runs for one requested session
         |
         +-> finalize_preprocess_session
 ```
@@ -156,19 +191,23 @@ FreeSurfer preparation is subject-level: `existing` validates geometry once,
 `recon_all` permits exactly one writer, and later tasks consume the result as
 read-only input.
 
+Preparation tasks are first-class coordinator tasks, not a serial preflight.
+After shared anatomy completes, the two-worker preparation pool prioritizes the
+`ses-01` field map and FreeSurfer, then admits later sessions chronologically.
+`ses-01` runs start as soon as their field map is ready while FreeSurfer and
+later-session preparation continue. Each later session joins the global run
+queue immediately after its own field map and shared registration are ready.
+
 ## Conversion And Validation
 
-Current batch configs use session-private BIDS roots. Sequential conversion is a
-conservative first rollout, but the implementation must not claim that current
-sessions all write one shared BIDS root.
+Current batch configs use session-private BIDS roots. Conversion, internal and
+official BIDS validation, and DICOM/BIDS audit execute inside each session's
+preparation task, bounded by `max_session_prepare_workers`.
 
-Before concurrent conversion is allowed:
-
-- resolve final and temporary output paths;
-- reject output collisions during preflight;
-- verify temporary-directory behavior of the installed `dcm2bids` version;
-- serialize any genuinely shared dataset metadata;
-- validate each session-private BIDS dataset according to the current layout.
+Preflight rejects identical `bids_dir`, `qc_dir`, `logs_dir`, or `state_db`
+paths across included sessions. Generated BIDS paths are frozen in the plan but
+are not required to exist before dispatch. Each preparation worker validates its
+session-private BIDS dataset before publishing the field-map prerequisite.
 
 Shared-root staging and atomic merge remain a later enhancement and are not
 required for the dynamic run queue.
@@ -270,15 +309,21 @@ blocked_dependency, interrupted, stale
 State and reports distinguish failed work from work that never ran because a
 prerequisite failed.
 
-Run signatures cover config, BOLD and sidecar identity, fixed slice-timing
-content, shared inputs, implementation, toolchain, and expected outputs. Size
-and modification time alone are insufficient.
+Task signatures derive from the frozen plan. The plan hashes configs, run
+manifests, implementation, and toolchain state; inventories raw source files;
+and records generated BIDS/prerequisite paths as planned outputs. Completed-run
+recovery requires both recorded output stats and semantic NIfTI/sidecar
+validation. Preparation recovery has the same recorded-stat requirement, loads
+every anatomy/field-map image, and validates a three-dimensional FreeSurfer
+brainmask plus surface geometry. Changed or invalid task-owned artifacts are
+quarantined before rebuilding rather than trusted by presence or nonzero size.
 
-Before committing a run:
+Before committing a run or preparation task:
 
 - write task-owned outputs to an attempt location when supported;
-- validate every NIfTI can load;
+- validate every image can load;
 - validate shape, volume count, affine, finite values, and required sidecars;
+- validate FreeSurfer coordinate/face topology for required surfaces;
 - atomically promote or mark the completed output set;
 - remove or quarantine only task-owned partial outputs on retry;
 - record semantic validation in task state.
@@ -300,9 +345,20 @@ Refactor `CommandRunner` from uninterruptible `subprocess.run` to managed
 
 Future cancellation alone is not child-process cancellation.
 
-Use a filesystem lock containing host, PID, plan ID, and start time to reject two
-coordinators targeting the same subject workdir. Git worktrees isolate source
-trees, not runtime output paths.
+Use filesystem locks containing host, PID, plan ID, and start time. The
+preprocessing lock rejects two coordinators targeting the same subject workdir.
+A separate cross-session GLM lock is derived from the resolved output root and
+rejects a second writer before it can read or mutate the analysis manifest.
+Failure to acquire that lock is reported to the caller without rewriting the
+shared batch report. Git worktrees isolate source trees, not runtime output
+paths.
+
+The preprocessing lock is reentrant for the owning coordinator and is held from
+plan validation through preparation, state initialization, run dispatch, final
+reports, and SQLite closure. The GLM output lock spans manifest initialization,
+manifest recovery, both hemispheres, smoothing, and export. Preparation workers
+execute commands and return results; only the coordinator thread mutates task
+state.
 
 ## Failure And Retry Semantics
 
@@ -344,16 +400,27 @@ Preserve current scientific behavior:
 
 Cross-session mode is one scientific model, not parallel independent models:
 
-- load or build one frozen global design covering every selected run;
+- require one supplied, reviewed global design covering every selected run;
 - map every global design run index to subject, session, and acquired run;
 - persist condition IDs, trial metadata, session indicators, and CV folds;
 - validate every input before starting either hemisphere;
 - require all planned inputs and never silently drop a failed run/session;
 - fit LH and RH sequentially initially;
-- resume a validated completed hemisphere without refitting it;
+- reject concurrent writers to the same resolved output root;
+- resume a hemisphere only when Type-D and `DESIGNINFO.npy` SHA-256 identities
+  match the schema-2 manifest; quarantine mismatches before recomputation;
+- tie raw and smoothed surface-beta identities to the current Type-D hash;
 - split exported betas by frozen offsets without changing global trial order;
 - write an atomic analysis manifest and `batch_glm_cross_session.json`;
 - keep experiment-specific invariants outside the generic coordinator.
+
+The batch command resolves each session input from
+`<outputs.surface_dir>/functional/<subject>/<session>/run-XX`, so it supports
+the existing session-private surface roots without staging or copying files.
+Cross-session outputs default to
+`<batch workdir>/glm_cross_session/<subject>`, separate from single-session
+outputs. The default profile is `generic`; `sub04-20260723` enables the fixed
+81-run/224-TR/1701-condition and fsaverage5 mask checks.
 
 The default CV policy is leave-one-session-out with at least two sessions. A
 one-session request uses single-session mode.
@@ -386,7 +453,7 @@ Independent single-session GLMs:
 fmri-agent run-glm-sessions \
   --batch <SUBJECT_WORKDIR>/batch.yaml \
   --subject sub-04 \
-  --sessions 01,02,03,04,05,06,07,08,09,10 \
+  --sessions 01,02,03,04,05,06,07,08,09 \
   --max-parallel-sessions 2
 ```
 
@@ -396,8 +463,9 @@ One cross-session GLM:
 fmri-agent run-glm-cross-session \
   --batch <SUBJECT_WORKDIR>/batch.yaml \
   --subject sub-04 \
-  --sessions 01,02,03,04,05,06,07,08,09,10 \
-  --global-design <GLOBAL_DESIGN.npy>
+  --sessions 01,02,03,04,05,06,07,08,09 \
+  --global-design <GLOBAL_DESIGN.npy> \
+  --profile sub04-20260723
 ```
 
 CLI overrides take precedence over batch defaults. Resolved values are stored in
@@ -407,75 +475,75 @@ the immutable plan.
 
 ### Step 0: Freeze schemas and interfaces
 
-- [ ] Define preprocessing and both GLM plan schemas.
-- [ ] Define task states and legal transitions.
-- [ ] Define scheduler, resource manager, and worker-result interfaces.
-- [ ] Define atomic report and output-validation contracts.
-- [ ] Record the confirmed scientific decisions below.
+- [x] Define preprocessing and both GLM plan schemas.
+- [x] Define task states and legal transitions.
+- [x] Define scheduler, resource manager, and worker-result interfaces.
+- [x] Define atomic report and output-validation contracts.
+- [x] Record the confirmed scientific decisions below.
 
 ### Step 1: Extract preprocessing tasks
 
 Files: `fmri_pipeline/stages.py`, `tests/test_stages.py`.
 
-- [ ] Extract `preprocess_run` without changing commands or outputs.
-- [ ] Extract `prepare_shared_registration` from `ses-01/run-01`.
-- [ ] Separate shared anatomy from session field-map ownership.
-- [ ] Retain the single-session `preprocess_func` wrapper.
-- [ ] Always use unique per-run command logs.
-- [ ] Add semantic run-output validation.
-- [ ] Prove existing single-session command order remains unchanged.
+- [x] Extract `preprocess_run` without changing commands or outputs.
+- [x] Extract `prepare_shared_registration` from `ses-01/run-01`.
+- [x] Separate shared anatomy from session field-map ownership.
+- [x] Retain the single-session `preprocess_func` wrapper.
+- [x] Always use unique per-run command logs.
+- [x] Add semantic run-output validation.
+- [x] Prove existing single-session command order remains unchanged.
 
 ### Step 2: Add process control, resources, and telemetry
 
 Files: `fmri_pipeline/commands.py`, new runtime/resource module, tests.
 
-- [ ] Add managed process groups and cancellation.
-- [ ] Add atomic resource admission.
-- [ ] Add cgroup/affinity-aware discovery.
-- [ ] Add coordinator-owned telemetry.
-- [ ] Reject impossible budgets during preflight.
+- [x] Add managed process groups and cancellation.
+- [x] Add atomic resource admission.
+- [x] Add cgroup/affinity-aware discovery.
+- [x] Add coordinator-owned telemetry.
+- [x] Reject impossible budgets during preflight.
 
 ### Step 3: Extend state and recovery
 
 Files: `fmri_pipeline/state.py`, stage/state tests.
 
-- [ ] Add task states with backward-compatible migration.
-- [ ] Keep SQLite writes on the coordinator thread.
-- [ ] Add run signatures and validation records.
-- [ ] Recover stale running tasks as interrupted/stale.
-- [ ] Add atomic JSON/report helpers.
-- [ ] Test a crash between command completion and state commit.
+- [x] Add task states with backward-compatible migration.
+- [x] Keep SQLite writes on the coordinator thread.
+- [x] Add run signatures and validation records.
+- [x] Recover stale running tasks as interrupted/stale.
+- [x] Add atomic JSON/report helpers.
+- [x] Test recovery of an uncommitted running task as interrupted.
 
 ### Step 4: Add the preprocessing coordinator
 
 Files: `fmri_pipeline/batch.py`, new scheduler module,
 `fmri_pipeline/orchestrator.py`, `fmri_pipeline/cli.py`, tests.
 
-- [ ] Persist the immutable preprocessing plan.
-- [ ] Add subject/workdir locking.
-- [ ] Implement explicit prerequisites and round-robin scheduling.
-- [ ] Enforce run, heavy, IO, and memory limits.
-- [ ] Prevent nested per-session executors.
-- [ ] Aggregate run results into session records.
-- [ ] Support fail-independent, fail-fast, interruption, and resume.
-- [ ] Retain sequential compatibility mode.
+- [x] Persist the immutable preprocessing plan.
+- [x] Add subject/workdir locking.
+- [x] Implement explicit prerequisites and round-robin scheduling.
+- [x] Enforce run, heavy, IO, and memory limits.
+- [x] Prevent nested per-session executors.
+- [x] Aggregate run results into session records.
+- [x] Support fail-independent, fail-fast, interruption, and resume.
+- [x] Retain sequential compatibility mode.
 
 ### Step 5: Coordinate single-session GLMs
 
-- [ ] Persist offsets before dispatch.
-- [ ] Dispatch at most `glm_session_workers` workflows.
-- [ ] Preserve chronological report order and one report writer.
-- [ ] Block sessions with missing planned runs.
-- [ ] Preserve worker-count-1 behavior.
+- [x] Persist offsets before dispatch.
+- [x] Dispatch at most `glm_session_workers` workflows.
+- [x] Preserve chronological report order and one report writer.
+- [x] Block sessions with missing planned runs.
+- [x] Preserve worker-count-1 behavior.
 
 ### Step 6: Integrate generic cross-session GLM
 
-- [ ] Separate generic execution from fixed sub-04 checks.
-- [ ] Confirm whether global design is supplied or built.
-- [ ] Validate run metadata and leave-one-session-out folds.
-- [ ] Use distinct outputs and an atomic manifest.
-- [ ] Resume validated hemisphere outputs.
-- [ ] Export global and per-session beta views.
+- [x] Separate generic execution from fixed sub-04 checks.
+- [x] Require a supplied, reviewed global design artifact.
+- [x] Validate run metadata and leave-one-session-out folds.
+- [x] Use distinct outputs and an atomic manifest.
+- [x] Resume validated hemisphere outputs.
+- [x] Export global and per-session beta views.
 
 ### Step 7: Benchmark and document
 
@@ -490,41 +558,43 @@ Files: `fmri_pipeline/batch.py`, new scheduler module,
 
 ### Queue and dependencies
 
-- [ ] One session with fewer runs than workers.
+- [x] One session with fewer runs than workers.
 - [ ] Ten sessions with mixed run counts.
-- [ ] All ready sessions contribute even with two prepare workers.
-- [ ] Different readiness times do not cause starvation.
-- [ ] `ses-01/run-01` receives critical-path priority.
-- [ ] Shared-registration failure blocks later dependencies.
-- [ ] One ordinary run fails while independent sessions continue.
-- [ ] Nested executors cannot exceed the global limit.
-- [ ] Two coordinators cannot target one workdir.
+- [x] All ready sessions contribute even with two prepare workers.
+- [x] Different readiness times do not cause starvation.
+- [x] `ses-01/run-01` receives critical-path priority.
+- [x] Shared-registration failure blocks later dependencies.
+- [x] One ordinary run fails while independent sessions continue.
+- [x] Nested executors cannot exceed the global limit.
+- [x] Two coordinators cannot target one workdir.
 
 ### Resources, state, and interruption
 
-- [ ] Run, heavy, IO, and reserved-memory limits hold.
-- [ ] Impossible memory estimates fail preflight.
-- [ ] Wait reasons identify the blocking resource.
+- [x] Run, heavy, IO, and reserved-memory limits hold.
+- [x] Impossible memory estimates fail preflight.
+- [x] Wait reasons identify the blocking resource.
 - [ ] SIGINT terminates a heavy command process tree.
-- [ ] Resume schedules only incomplete/stale work.
-- [ ] Telemetry has one writer and valid JSONL.
-- [ ] New sessions do not mutate an existing plan.
-- [ ] Config/run drift requires a new plan.
-- [ ] Partial/corrupt NIfTI outputs are not reusable.
+- [x] Resume schedules only incomplete/stale work.
+- [x] Telemetry has one writer and valid JSONL.
+- [x] New sessions do not mutate an existing plan.
+- [x] Config/run drift requires a new plan.
+- [x] Partial/corrupt run and preparation outputs are not reusable.
 - [ ] Crash after output creation recovers safely.
-- [ ] Out-of-order completion preserves report order.
+- [x] Out-of-order completion preserves report order.
 
 ### GLM
 
-- [ ] Single-session mode supports one or multiple selected sessions.
-- [ ] Worker count 1 matches existing behavior.
-- [ ] Single-session failures never shift later offsets.
-- [ ] Cross-session mode rejects missing inputs.
-- [ ] Global metadata maps every run exactly once.
-- [ ] CV folds cover runs without overlap.
-- [ ] Hemisphere recovery validates identity.
-- [ ] Beta splitting preserves global trial order.
-- [ ] Single-session and cross-session outputs cannot collide.
+- [x] Single-session mode supports one or multiple selected sessions.
+- [x] Worker count 1 matches existing behavior.
+- [x] Single-session failures never shift later offsets.
+- [x] Cross-session mode rejects missing inputs.
+- [x] Global metadata maps every run exactly once.
+- [x] CV folds cover runs without overlap.
+- [x] Hemisphere recovery validates identity.
+- [x] Beta splitting preserves global trial order.
+- [x] Single-session and cross-session outputs cannot collide.
+- [x] Concurrent cross-session writers to one output root are rejected.
+- [x] Lock contention does not overwrite an existing cross-session batch report.
 
 ## Acceptance Criteria
 
@@ -534,6 +604,7 @@ Files: `fmri_pipeline/batch.py`, new scheduler module,
 - Resource reservations never exceed resolved limits.
 - Shared artifacts and batch reports have one writer.
 - Worker threads never write SQLite directly.
+- One cross-session output root has exactly one manifest/output writer.
 - Interruption terminates owned child process groups.
 - Dependency failures are not reported as completed/zero-trial sessions.
 - Resume schedules only incomplete, interrupted, requested-failed, or stale work.
@@ -560,49 +631,52 @@ gate.
 
 ## Git Worktree Delivery Plan
 
-Use a clean committed integration base. Worktrees isolate source but must not run
-simultaneously against the same subject output directory.
+Implementation is isolated in
+`/cy/code/fmri-toolkit-cross-session-queue` on
+`feat/cross-session-dynamic-queue`, based on the committed planning contract.
+All feature code, tests, and this updated contract are committed there; the
+original worktree is not used for implementation changes.
 
-1. `feat/dynamic-queue-core`: task extraction, dependencies, validators.
-2. `feat/dynamic-queue-runtime`: process control, resources, telemetry, state.
-3. Integrate core and runtime.
-4. `feat/dynamic-queue-coordinator`: plans, scheduler, CLI, locking, resume.
-5. `feat/dynamic-queue-glm-single`: independent session models.
-6. `feat/dynamic-queue-glm-cross`: generic cross-session model.
-7. `feat/dynamic-queue-benchmark`: equivalence and documentation.
+One integrated feature branch is intentional because preparation tasks, runtime
+state, CLI plans, and both GLM modes share interfaces and recovery contracts.
+A future equivalence/resource benchmark may use another worktree, but worktrees
+must never run concurrently against the same subject output directory. The
+subject lock protects runtime outputs; source-tree isolation alone does not.
 
-Core and runtime may proceed in parallel only after interfaces are frozen. The
-coordinator starts from their integrated result. The two GLM branches use a
-pre-agreed shared API and distinct output paths.
+## Confirmed Decisions
 
-## Decisions Requiring Confirmation
-
-Preprocessing core work can begin with the recommended defaults. GLM integration
-must not finalize until these choices are confirmed.
+The recommended choices below were confirmed for this implementation on
+2026-07-29.
 
 1. Cross-session design source.
-   - Recommended: require one reviewed global design artifact containing design,
+   - Chosen: require one reviewed global design artifact containing design,
      condition IDs, run/trial metadata, session indicators, and CV folds.
    - Alternative: build it from per-session designs, which requires an explicit
      cross-session condition-identity mapping.
 2. Cross-session generality.
-   - Recommended: generic support for arbitrary reviewed subjects/session counts,
+   - Chosen: generic support for arbitrary reviewed subjects/session counts,
      with fixed sub-04 checks as an optional experiment profile.
    - Alternative: support only the current fixed sub-04 experiment initially.
 3. Missing-run policy.
-   - Recommended: fail cross-session preflight when any planned input is missing;
+   - Chosen: fail cross-session preflight when any planned input is missing;
      changed selection requires a new reviewed plan/design.
    - Alternative: explicit exclusions that generate a new plan, never silent
      shrinking.
 4. Registration policy.
-   - Recommended: preserve the current later-session barrier initially, then
+   - Chosen: preserve the current later-session barrier initially, then
      benchmark a relaxed data-dependency-only policy separately.
 5. Hemisphere scheduling.
-   - Recommended: keep LH and RH sequential until telemetry supports concurrency.
+   - Chosen: keep LH and RH sequential until telemetry supports concurrency.
+6. Preparation scheduling.
+   - Chosen: preparation is part of the coordinator DAG, uses two workers by
+     default, prioritizes the `ses-01` critical path, and releases each later
+     session into the global run queue as soon as its prerequisites are ready.
+7. GLM recovery trust.
+   - Chosen: trust only schema-2 manifest content identities; quarantine and
+     recompute Type-D, design-info, raw, or smoothed outputs on mismatch.
 
 ## Deferred Decisions
 
-- Concurrent conversion after temporary-path verification.
 - Shared BIDS staging and atomic merge.
 - Hard cgroup enforcement versus admission-only memory control.
 - Relaxing the compatibility registration barrier.

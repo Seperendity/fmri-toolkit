@@ -420,10 +420,12 @@ def _toolchain_fingerprint(config: PipelineConfig, stage: str) -> str:
 
 
 class Orchestrator:
-    def __init__(self, config: PipelineConfig):
+    def __init__(
+        self, config: PipelineConfig, *, runner: Optional[CommandRunner] = None
+    ):
         self.config = config
         self.state = StateStore(config.state_db)
-        self.runner = CommandRunner(
+        self.runner = runner or CommandRunner(
             Path(config.data["outputs"]["logs_dir"]) / "commands.jsonl",
             env=runtime_environment(config),
         )

@@ -27,6 +27,7 @@ from .protocol import (
     PROTOCOL_REGISTRATION_RUN,
     PROTOCOL_REGISTRATION_SESSION,
 )
+from .runtime import DEFAULT_BATCH_EXECUTION
 
 SESSION_AUXILIARY_DIRS = {"Session_design"}
 
@@ -365,6 +366,7 @@ def build_batch_plan(
         "data_root": str(Path(data_root).expanduser().resolve()),
         "workdir": str(work),
         "anatomy_session": anatomy_label,
+        "batch_execution": dict(DEFAULT_BATCH_EXECUTION),
         "review": {"session_order": "needs_confirmation", "confirmed_by": None,},
         "sessions": sessions,
     }
