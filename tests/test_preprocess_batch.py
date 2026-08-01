@@ -1113,3 +1113,28 @@ def test_volatile_system_usage_does_not_change_frozen_plan(tmp_path: Path):
     assert resumed["valid"] is True
     assert resumed["plan_id"] == initial_plan_id
     assert resumed["resources"]["system"]["host_available_memory_gb"] == 88
+
+
+def test_new_run_tasks_skip_semantic_recovery_without_outputs(
+    tmp_path: Path, monkeypatch
+):
+    batch = _batch(tmp_path, run_counts=(1,))
+
+    def unexpected_validation(*_args, **_kwargs):
+        raise AssertionError("missing outputs must skip semantic recovery")
+
+    monkeypatch.setattr(
+        preprocess_batch_module,
+        "validate_preprocess_run_phase_outputs",
+        unexpected_validation,
+    )
+
+    report = run_preprocess_sessions(
+        batch,
+        skip_prepare=True,
+        system_resources=_system(),
+        run_worker=_write_run_outputs,
+        registration_worker=_write_registration,
+    )
+
+    assert report["valid"] is True

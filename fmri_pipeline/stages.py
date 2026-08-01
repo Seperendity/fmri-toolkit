@@ -699,7 +699,9 @@ def _preprocess_runner_for_run(ctx: StageContext, run: str) -> CommandRunner:
 
 def validate_image_output(path: Path) -> Dict[str, object]:
     try:
-        image = nib.load(str(path))
+        # A persistent opener lets sequential volume reads advance through a
+        # .nii.gz stream instead of reopening and decompressing it per volume.
+        image = nib.load(str(path), keep_file_open=True)
     except Exception as error:
         raise ValueError(f"cannot load image output {path}: {error}") from error
     shape = tuple(int(value) for value in image.shape)
@@ -739,6 +741,8 @@ def validate_preprocess_run_outputs(
             raise ValueError(f"run-{run} is not selected for {ctx.session}")
         bold = selected[run]
     bold = Path(bold)
+    outputs = preprocess_run_output_paths(ctx, run)
+    _require(outputs, f"run-{run} preprocess_func")
     sidecar = _sidecar(bold)
     with sidecar.open("r", encoding="utf-8") as handle:
         metadata = json.load(handle)
@@ -750,8 +754,6 @@ def validate_preprocess_run_outputs(
     bold_shape = tuple(bold_info["shape"])
     if len(bold_shape) != 4:
         raise ValueError(f"BOLD input must be four-dimensional: {bold}")
-    outputs = preprocess_run_output_paths(ctx, run)
-    _require(outputs, f"run-{run} preprocess_func")
     motion = outputs[0]
     if motion.stat().st_size <= 0:
         raise ValueError(f"motion parameter output is empty: {motion}")
@@ -815,14 +817,20 @@ def validate_preprocess_run_phase_outputs(
         return validate_preprocess_run_outputs(ctx, run, bold)
 
     bold = Path(bold)
+    if phase == "epi_ready":
+        outputs = preprocess_run_epi_output_paths(ctx, run)
+    elif phase == "applywarp":
+        outputs = preprocess_run_applywarp_output_paths(ctx, run)
+    else:
+        outputs = preprocess_run_downsample_output_paths(ctx, run)
+    _require(outputs, f"run-{run} {phase}")
+
     bold_info = validate_image_output(bold)
     bold_shape = tuple(bold_info["shape"])
     if len(bold_shape) != 4:
         raise ValueError(f"BOLD input must be four-dimensional: {bold}")
 
     if phase == "epi_ready":
-        outputs = preprocess_run_epi_output_paths(ctx, run)
-        _require(outputs, f"run-{run} epi_ready")
         timing_path, mc, motion, mean, warp, one_volume = outputs
         sidecar = _sidecar(bold)
         with sidecar.open("r", encoding="utf-8") as handle:
@@ -885,12 +893,6 @@ def validate_preprocess_run_phase_outputs(
             "slice_timing_entries": len(timing_values),
         }
 
-    outputs = (
-        preprocess_run_applywarp_output_paths(ctx, run)
-        if phase == "applywarp"
-        else preprocess_run_downsample_output_paths(ctx, run)
-    )
-    _require(outputs, f"run-{run} {phase}")
     image = validate_image_output(outputs[0])
     shape = tuple(image["shape"])
     if len(shape) != 4 or shape[-1] != bold_shape[-1]:

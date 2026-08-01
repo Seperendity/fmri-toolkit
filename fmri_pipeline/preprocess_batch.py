@@ -1180,6 +1180,11 @@ class BatchPreprocessCoordinator:
                     continue
                 if self._matching_live_activity(task) is not None:
                     continue
+                # Semantic validation can stream entire compressed NIfTI files.
+                # A new task has nothing to recover unless every expected output
+                # already exists and is non-empty.
+                if not _paths_valid(task["expected_outputs"]):
+                    continue
                 try:
                     validation = self._validate_existing_task_outputs(task)
                 except Exception:

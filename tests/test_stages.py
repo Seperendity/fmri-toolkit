@@ -9,6 +9,8 @@ import nibabel as nib
 import numpy as np
 import pytest
 
+import fmri_pipeline.stages as stages_module
+
 from fmri_pipeline.config import PipelineConfig
 from fmri_pipeline.stages import (
     StageContext,
@@ -18,6 +20,8 @@ from fmri_pipeline.stages import (
     mask_betas,
     preprocess_func,
     project_func_surface,
+    validate_image_output,
+    validate_preprocess_run_phase_outputs,
     volume_to_surface,
 )
 from test_config import minimal_config
@@ -1047,3 +1051,65 @@ def test_mask_betas_preserves_legacy_full_output_layout(
         assert np.lib.format.read_magic(handle) == (1, 0)
         np.lib.format.read_array_header_1_0(handle)
         assert handle.read(2) == b"\x80\x04"
+
+
+def test_validate_image_output_keeps_compressed_file_open(
+    tmp_path: Path, monkeypatch
+):
+    path = tmp_path / "four_dimensional.nii.gz"
+    nib.save(
+        nib.Nifti1Image(
+            np.ones((3, 3, 3, 4), dtype=np.float32),
+            np.eye(4),
+        ),
+        path,
+    )
+    original_load = nib.load
+    calls = []
+
+    def recording_load(filename, **kwargs):
+        calls.append((filename, kwargs))
+        return original_load(filename, **kwargs)
+
+    monkeypatch.setattr(stages_module.nib, "load", recording_load)
+
+    result = validate_image_output(path)
+
+    assert result["finite"] is True
+    assert calls == [(str(path), {"keep_file_open": True})]
+
+
+@pytest.mark.parametrize(
+    ("phase", "missing_label"),
+    [
+        ("complete", "preprocess_func"),
+        ("epi_ready", "epi_ready"),
+        ("applywarp", "applywarp"),
+        ("downsample", "downsample"),
+    ],
+)
+def test_phase_validation_checks_outputs_before_loading_bold(
+    tmp_path: Path, monkeypatch, phase: str, missing_label: str
+):
+    config = PipelineConfig.from_dict(minimal_config(tmp_path))
+    context = StageContext(config, None, None, "run")
+
+    def unexpected_validation(_path):
+        raise AssertionError("BOLD must not be read when phase outputs are absent")
+
+    monkeypatch.setattr(
+        stages_module,
+        "validate_image_output",
+        unexpected_validation,
+    )
+
+    with pytest.raises(
+        FileNotFoundError,
+        match=f"run-01 {missing_label} missing artifacts",
+    ):
+        validate_preprocess_run_phase_outputs(
+            context,
+            "01",
+            tmp_path / "missing_bold.nii.gz",
+            phase,
+        )
