@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 from typing import List, Optional
 
+import numpy as np
+
 from .batch import (
     attach_designs,
     build_batch_plan,
@@ -198,9 +200,9 @@ def _config_with_auto_runs(config: PipelineConfig) -> PipelineConfig:
         functional_paths,
         int(config.data["glm"]["drop_last_trs"]),
         run_labels=runs,
-        expected_events_per_run=int(
-            config.data["beta_extraction"]["stimuli_per_run"]
-        ),
+        expected_events_per_run=config.data["beta_extraction"][
+            "stimuli_per_run"
+        ],
     )
     resolver = BidsResolver(config.data["outputs"]["bids_dir"])
     bold_sidecars = []
@@ -225,6 +227,10 @@ def _config_with_auto_runs(config: PipelineConfig) -> PipelineConfig:
     data = copy.deepcopy(config.data)
     data["selection"]["runs"] = runs
     data["glm"]["design"]["selected_run_indices"] = indices
+    if data["beta_extraction"]["stimuli_per_run"] == "from_design":
+        data["beta_extraction"]["stimuli_per_run"] = [
+            int(np.count_nonzero(run)) for run in design_runs
+        ]
     data["review"]["parameters"]["/selection/runs"] = {
         "source": "auto_discovered_preprocessed_runs_with_bids_design_validation",
         "status": "auto_verified",
@@ -326,7 +332,7 @@ def _run_glm_sessions(args: argparse.Namespace) -> int:
         extraction = config.data["beta_extraction"]
         keep = trial_keep_mask(
             len(config.data["selection"]["runs"]),
-            int(extraction["stimuli_per_run"]),
+            extraction["stimuli_per_run"],
             extraction["remove_every_n"],
         )
         kept_stimuli = int(keep.sum())

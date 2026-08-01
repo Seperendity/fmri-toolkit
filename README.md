@@ -338,7 +338,12 @@ run 级并发由 `preprocessing.max_parallel_runs` 控制，且不得超过
 ### 设计矩阵与 trial
 
 提供设计矩阵后，流程会推导 `selected_run_indices`、`stimuli_per_run` 和
-`drop_last_trs`；事件数不使用固定示例值。
+`drop_last_trs`；事件数不使用固定示例值。`beta_extraction.stimuli_per_run`
+可设置为统一的正整数、与 selected runs 一一对应的正整数列表，或
+`from_design`。使用 `--auto-runs` 时，`from_design` 会解析为实际的逐-run 事件数。
+
+标准化 object payload 若同时提供唯一的 `condition_ids`，`mask_betas` 会额外输出
+与 beta trial 列严格对齐的 `sessionXX_condition_ids.npy`。
 
 `remove_every_n: null` 表示保留全部 trial，仅在范式明确要求周期性排除时改为正整数。
 过滤后的 trial 数、beta trial 维度和 metadata 索引必须一致。

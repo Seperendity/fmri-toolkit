@@ -65,8 +65,11 @@ DATA_ROOT/
 当前范式检查：
 
 - 值必须为 0/1，且每个 TR 最多一个 active condition。
-- 每个 run 的事件数由当前范式设计矩阵推导；同一 session 的 run 必须一致。例如旧范式
-  为 105，新范式可以为 63，并写入 `beta_extraction.stimuli_per_run`。
+- 每个 run 的事件数由当前范式设计矩阵推导，允许同一 session 内不同 run 数量不同。
+  `beta_extraction.stimuli_per_run` 可写统一正整数、逐-run 正整数列表或
+  `from_design`。
+- 标准化 object payload 可以包含与 design condition 轴一一对应且唯一的
+  `condition_ids`；最终 mask 输出需保存与 beta trial 列对齐的 condition ID。
 - `selected_run_indices` 固定为 BIDS run 编号减 1，例如 runs=`01 03` 对应
   `[0, 2]`。
 - `drop_last_trs = BOLD volumes - design rows`，各 run 必须可由同一个非负整数表达。
