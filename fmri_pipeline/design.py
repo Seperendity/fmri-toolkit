@@ -43,6 +43,38 @@ def load_design_array(path: Union[Path, str]) -> np.ndarray:
     return array
 
 
+def load_design_condition_ids(
+    path: Union[Path, str],
+) -> Optional[np.ndarray]:
+    """Load condition labels when a standardized design payload provides them."""
+    design_path = Path(path)
+    payload_array = np.load(design_path, allow_pickle=True)
+    if payload_array.shape != () or payload_array.dtype != object:
+        return None
+    payload = payload_array.item()
+    if not isinstance(payload, dict) or "condition_ids" not in payload:
+        return None
+    design = np.asarray(payload.get("design"))
+    if design.ndim == 4 and design.shape[0] == 1:
+        design = design[0]
+    if design.ndim != 3:
+        raise ValueError(
+            f"cannot validate condition_ids against design shape {design.shape}: "
+            f"{design_path}"
+        )
+    condition_ids = np.asarray(payload["condition_ids"], dtype=str)
+    if condition_ids.shape != (design.shape[2],):
+        raise ValueError(
+            f"condition_ids shape {condition_ids.shape} does not match "
+            f"{design.shape[2]} design columns: {design_path}"
+        )
+    if any(not value for value in condition_ids.tolist()):
+        raise ValueError(f"condition_ids contains an empty value: {design_path}")
+    if np.unique(condition_ids).size != condition_ids.size:
+        raise ValueError(f"condition_ids must be unique: {design_path}")
+    return condition_ids
+
+
 def load_design_runs(
     path: Union[Path, str], selected_indices: Sequence[int]
 ) -> Tuple[List[np.ndarray], DesignSummary]:
@@ -68,12 +100,49 @@ def load_design_runs(
     return selected, summary
 
 
+def chronological_condition_indices(
+    design_runs: Sequence[np.ndarray],
+) -> np.ndarray:
+    """Return design-column indices in GLMsingle's run/onset trial order."""
+    ordered: List[int] = []
+    for design in design_runs:
+        onset_rows, condition_columns = np.nonzero(design)
+        order = np.argsort(onset_rows, kind="stable")
+        ordered.extend(condition_columns[order].astype(int).tolist())
+    return np.asarray(ordered, dtype=np.int64)
+
+
+def stimuli_per_run_counts(
+    num_runs: int,
+    stimuli_per_run: Union[int, Sequence[int]],
+) -> List[int]:
+    """Normalize a uniform or per-run trial-count rule."""
+    if isinstance(stimuli_per_run, int) and not isinstance(stimuli_per_run, bool):
+        counts = [stimuli_per_run] * num_runs
+    elif isinstance(stimuli_per_run, Sequence) and not isinstance(
+        stimuli_per_run, (str, bytes)
+    ):
+        counts = list(stimuli_per_run)
+    else:
+        raise ValueError("stimuli_per_run must be an integer or sequence of integers")
+    if len(counts) != num_runs:
+        raise ValueError(
+            f"stimuli_per_run has {len(counts)} entries but there are {num_runs} runs"
+        )
+    if any(
+        not isinstance(count, int) or isinstance(count, bool) or count <= 0
+        for count in counts
+    ):
+        raise ValueError("stimuli_per_run values must be positive integers")
+    return counts
+
+
 def validate_design_alignment(
     design_runs: Sequence[np.ndarray],
     functional_paths: Sequence[Union[Path, str]],
     drop_last_trs: int,
     run_labels: Optional[Sequence[str]] = None,
-    expected_events_per_run: Optional[int] = None,
+    expected_events_per_run: Optional[Union[int, Sequence[int], str]] = None,
 ) -> List[dict]:
     if len(design_runs) != len(functional_paths):
         raise ValueError(
@@ -86,8 +155,18 @@ def validate_design_alignment(
     )
     if len(labels) != len(design_runs):
         raise ValueError("run label count does not match design run count")
+    if expected_events_per_run == "from_design":
+        expected_counts = [int(np.count_nonzero(run)) for run in design_runs]
+    elif expected_events_per_run is not None:
+        expected_counts = stimuli_per_run_counts(
+            len(design_runs), expected_events_per_run
+        )
+    else:
+        expected_counts = None
     report = []
-    for run_label, design, functional in zip(labels, design_runs, functional_paths):
+    for run_position, (run_label, design, functional) in enumerate(
+        zip(labels, design_runs, functional_paths)
+    ):
         if not np.isfinite(design).all():
             raise ValueError(f"run {run_label}: design contains NaN or Inf")
         if not np.isin(design, (0, 1)).all():
@@ -97,13 +176,13 @@ def validate_design_alignment(
                 f"run {run_label}: design has multiple active conditions in one TR"
             )
         events = int(np.count_nonzero(design))
-        if (
-            expected_events_per_run is not None
-            and events != expected_events_per_run
-        ):
+        expected_events = (
+            expected_counts[run_position] if expected_counts is not None else None
+        )
+        if expected_events is not None and events != expected_events:
             raise ValueError(
                 f"run {run_label}: design has {events} events but the configured "
-                f"paradigm expects {expected_events_per_run}"
+                f"paradigm expects {expected_events}"
             )
         image = nib.load(str(functional))
         if len(image.shape) != 4:
@@ -136,14 +215,16 @@ def remove_inactive_conditions(
 
 
 def trial_keep_mask(
-    num_runs: int, stimuli_per_run: int, remove_every_n: Optional[int]
+    num_runs: int,
+    stimuli_per_run: Union[int, Sequence[int]],
+    remove_every_n: Optional[int],
 ) -> np.ndarray:
-    mask = np.ones(num_runs * stimuli_per_run, dtype=bool)
+    counts = stimuli_per_run_counts(num_runs, stimuli_per_run)
+    mask = np.ones(sum(counts), dtype=bool)
     if remove_every_n is None:
         return mask
-    for run_index in range(num_runs):
-        start = run_index * stimuli_per_run
-        mask[
-            start + remove_every_n - 1 : start + stimuli_per_run : remove_every_n
-        ] = False
+    start = 0
+    for count in counts:
+        mask[start + remove_every_n - 1 : start + count : remove_every_n] = False
+        start += count
     return mask

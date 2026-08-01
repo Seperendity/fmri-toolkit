@@ -488,13 +488,33 @@ class PipelineConfig:
 
         extraction = self.data["beta_extraction"]
         stimuli_per_run = extraction["stimuli_per_run"]
-        if (
-            not isinstance(stimuli_per_run, int)
-            or isinstance(stimuli_per_run, bool)
-            or stimuli_per_run <= 0
+        if stimuli_per_run == "from_design":
+            pass
+        elif isinstance(stimuli_per_run, int) and not isinstance(
+            stimuli_per_run, bool
         ):
+            if stimuli_per_run <= 0:
+                raise ConfigError(
+                    "beta_extraction.stimuli_per_run must be positive"
+                )
+        elif isinstance(stimuli_per_run, list):
+            if len(stimuli_per_run) != len(runs):
+                raise ConfigError(
+                    "beta_extraction.stimuli_per_run must contain one count per run"
+                )
+            if any(
+                not isinstance(count, int)
+                or isinstance(count, bool)
+                or count <= 0
+                for count in stimuli_per_run
+            ):
+                raise ConfigError(
+                    "beta_extraction.stimuli_per_run values must be positive integers"
+                )
+        else:
             raise ConfigError(
-                "beta_extraction.stimuli_per_run must be a positive integer"
+                "beta_extraction.stimuli_per_run must be a positive integer, "
+                "a per-run integer list, or 'from_design'"
             )
         remove_every_n = extraction["remove_every_n"]
         if remove_every_n is not None and (
@@ -686,7 +706,12 @@ class PipelineConfig:
                 result.append((pointer, item["status"]))
         return sorted(result)
 
-    def assert_runnable(self, target_stage: str = "validate_design") -> None:
+    def assert_runnable(
+        self,
+        target_stage: str = "validate_design",
+        *,
+        require_native_surface_geometry: bool = True,
+    ) -> None:
         if self.design_pending and target_stage in DESIGN_REQUIRED_STAGES:
             raise ConfigError(
                 f"target stage {target_stage!r} requires a design matrix; "
@@ -759,7 +784,10 @@ class PipelineConfig:
             recon_name = freesurfer["subject_mapping"].get(subject)
             subjects_dir = Path(freesurfer["subjects_dir"])
             surface_subjects = [self.data["surface"]["space"]]
-            if freesurfer["mode"] == "existing":
+            if (
+                freesurfer["mode"] == "existing"
+                and require_native_surface_geometry
+            ):
                 surface_subjects.insert(0, recon_name)
             required_surfaces = []
             for name in surface_subjects:
