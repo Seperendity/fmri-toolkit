@@ -442,10 +442,17 @@ class Orchestrator:
         force_stage: Optional[str] = None,
     ) -> str:
         self.config.validate_schema()
-        self.config.assert_runnable(target_stage)
+        stages = selected_stages(target_stage, start_stage)
+        requires_native_surface_geometry = "project_func_surface" in stages or (
+            self.config.data["glm"]["mode"] == "volume_first"
+            and "volume_to_surface" in stages
+        )
+        self.config.assert_runnable(
+            target_stage,
+            require_native_surface_geometry=requires_native_surface_geometry,
+        )
         if self.config.source is None:
             raise ValueError("orchestration requires a config loaded from disk")
-        stages = selected_stages(target_stage, start_stage)
         if force_stage and force_stage not in stages:
             raise ValueError(
                 f"force stage {force_stage!r} is not selected by target {target_stage!r}"

@@ -145,6 +145,29 @@ def test_scientific_parameters_are_strictly_validated(tmp_path, mutate, message)
         PipelineConfig.from_dict(data)
 
 
+def test_stimuli_per_run_accepts_from_design_and_per_run_counts(tmp_path):
+    data = minimal_config(tmp_path)
+    data["beta_extraction"]["stimuli_per_run"] = "from_design"
+    assert (
+        PipelineConfig.from_dict(data).data["beta_extraction"]["stimuli_per_run"]
+        == "from_design"
+    )
+
+    data = minimal_config(tmp_path)
+    data["beta_extraction"]["stimuli_per_run"] = [104]
+    assert PipelineConfig.from_dict(data).data["beta_extraction"][
+        "stimuli_per_run"
+    ] == [104]
+
+    data["beta_extraction"]["stimuli_per_run"] = [104, 105]
+    with pytest.raises(ConfigError, match="one count per run"):
+        PipelineConfig.from_dict(data)
+
+    data["beta_extraction"]["stimuli_per_run"] = [0]
+    with pytest.raises(ConfigError, match="positive integers"):
+        PipelineConfig.from_dict(data)
+
+
 def test_preprocessing_parallel_run_defaults_and_cpu_limit(tmp_path):
     data = minimal_config(tmp_path)
     config = PipelineConfig.from_dict(data)
@@ -313,6 +336,42 @@ def test_runnable_config_requires_external_inputs(tmp_path):
     config.assert_runnable("preprocess_func")
     with pytest.raises(ConfigError, match="glm.design.path does not exist"):
         config.assert_runnable()
+
+
+def test_native_surface_geometry_can_be_skipped_for_reused_fsaverage_inputs(tmp_path):
+    data = minimal_config(tmp_path)
+    work = Path(data["outputs"]["workdir"])
+    work.mkdir(parents=True)
+
+    design = tmp_path / "design.npy"
+    design.write_bytes(b"design")
+    data["glm"]["design"]["path"] = str(design)
+    dcm_config = work / "dcm.json"
+    dcm_config.write_text("{}", encoding="utf-8")
+
+    subjects_dir = tmp_path / "subjects"
+    data["freesurfer"]["subjects_dir"] = str(subjects_dir)
+    for name in ("fsaverage5",):
+        for hemi in ("lh", "rh"):
+            for surface_name in ("white", "pial", "sphere.reg"):
+                path = subjects_dir / name / "surf" / f"{hemi}.{surface_name}"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"surface")
+
+    mask_root = tmp_path / "mask"
+    data["surface"]["mask"] = str(mask_root / "{hemi}.mgz")
+    for hemi in ("lh", "rh"):
+        mask = mask_root / f"{hemi}.mgz"
+        mask.parent.mkdir(parents=True, exist_ok=True)
+        mask.write_bytes(b"mask")
+
+    data["glm"]["mode"] = "surface_first"
+    config = PipelineConfig.from_dict(data)
+    with pytest.raises(ConfigError, match="required FreeSurfer geometry"):
+        config.assert_runnable("mask_betas")
+    config.assert_runnable(
+        "mask_betas", require_native_surface_geometry=False
+    )
 
 
 def test_informational_series_rules_cannot_silently_override_converter(tmp_path):

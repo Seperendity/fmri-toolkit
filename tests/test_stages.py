@@ -1113,3 +1113,63 @@ def test_phase_validation_checks_outputs_before_loading_bold(
             tmp_path / "missing_bold.nii.gz",
             phase,
         )
+
+
+def test_mask_betas_derives_variable_counts_and_exports_condition_ids(tmp_path: Path):
+    data = minimal_config(tmp_path)
+    data["glm"]["mode"] = "surface_first"
+    data["selection"]["runs"] = ["01", "02"]
+    data["glm"]["design"]["selected_run_indices"] = [0, 1]
+    data["beta_extraction"] = {
+        "stimuli_per_run": "from_design",
+        "remove_every_n": None,
+        "start_stim_idx": 7,
+    }
+
+    design = np.zeros((2, 4, 3), dtype=np.uint8)
+    design[0, 0, 1] = 1
+    design[0, 2, 0] = 1
+    design[1, 1, 2] = 1
+    design_path = tmp_path / "variable-design.npy"
+    np.save(
+        design_path,
+        {
+            "design": design,
+            "condition_ids": np.asarray(["image-a", "image-b", "image-c"]),
+        },
+    )
+    data["glm"]["design"]["path"] = str(design_path)
+
+    mask_root = tmp_path / "variable-masks"
+    mask_root.mkdir()
+    data["surface"]["mask"] = str(mask_root / "{hemi}.mgz")
+    for hemi in ("lh", "rh"):
+        nib.save(
+            nib.MGHImage(np.ones((2, 1, 1), dtype=np.float32), np.eye(4)),
+            mask_root / f"{hemi}.mgz",
+        )
+
+    surface = Path(data["outputs"]["surface_dir"]) / "full" / "sub-01"
+    surface.mkdir(parents=True)
+    for offset, hemi in enumerate(("lh", "rh")):
+        values = np.arange(6, dtype=np.float32).reshape(2, 3) + offset * 10
+        nib.save(
+            nib.Nifti1Image(values[:, None, None, :], np.eye(4)),
+            surface / f"{hemi}.betas_session01.fs5_sm.nii.gz",
+        )
+
+    config = PipelineConfig.from_dict(data)
+    outputs = mask_betas(StageContext(config, None, None, "variable-run"))
+
+    assert len(outputs) == 3
+    beta_path, metadata_path, condition_ids_path = outputs
+    assert np.load(beta_path).shape == (4, 3)
+    assert np.load(condition_ids_path).tolist() == [
+        "image-b",
+        "image-a",
+        "image-c",
+    ]
+    metadata = np.load(metadata_path, allow_pickle=True).item()
+    assert metadata["num_stimuli"] == 3
+    assert metadata["start_stim_idx"] == 7
+    assert metadata["end_stim_idx"] == 9

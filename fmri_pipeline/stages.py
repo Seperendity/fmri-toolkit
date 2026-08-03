@@ -21,8 +21,11 @@ from .bids_finalize import finalize_bids_dataset, write_events_files
 from .commands import CommandRunner
 from .config import ConfigError, PipelineConfig
 from .design import (
+    chronological_condition_indices,
+    load_design_condition_ids,
     load_design_runs,
     remove_inactive_conditions,
+    stimuli_per_run_counts,
     trial_keep_mask,
     validate_design_alignment,
 )
@@ -1356,9 +1359,7 @@ def validate_design(ctx: StageContext) -> List[Path]:
         functional,
         int(ctx.config.data["glm"]["drop_last_trs"]),
         run_labels=ctx.config.data["selection"]["runs"],
-        expected_events_per_run=int(
-            ctx.config.data["beta_extraction"]["stimuli_per_run"]
-        ),
+        expected_events_per_run=ctx.config.data["beta_extraction"]["stimuli_per_run"],
     )
     path = Path(ctx.outputs["qc_dir"]) / "design_validation.json"
     return [
@@ -1731,9 +1732,7 @@ def _glmsingle_surface(ctx: StageContext) -> List[Path]:
             functional,
             int(config["drop_last_trs"]),
             run_labels=runs,
-            expected_events_per_run=int(
-                ctx.config.data["beta_extraction"]["stimuli_per_run"]
-            ),
+            expected_events_per_run=ctx.config.data["beta_extraction"]["stimuli_per_run"],
         )
     tr, input_report = _validate_glm_inputs(
         ctx, design_runs, functional_by_hemi[hemispheres[0]]
@@ -1876,9 +1875,7 @@ def glmsingle(ctx: StageContext) -> List[Path]:
         functional,
         int(config["drop_last_trs"]),
         run_labels=ctx.config.data["selection"]["runs"],
-        expected_events_per_run=int(
-            ctx.config.data["beta_extraction"]["stimuli_per_run"]
-        ),
+        expected_events_per_run=ctx.config.data["beta_extraction"]["stimuli_per_run"],
     )
     tr, input_report = _validate_glm_inputs(ctx, design_runs, functional)
 
@@ -2414,13 +2411,48 @@ def mask_betas(ctx: StageContext) -> List[Path]:
         )
     extraction = ctx.config.data["beta_extraction"]
     num_runs = len(ctx.config.data["selection"]["runs"])
+    configured_counts = extraction["stimuli_per_run"]
+    design_config = ctx.config.data["glm"]["design"]
+    design_path = Path(design_config["path"])
+    design_runs = None
+    actual_counts = None
+    if configured_counts == "from_design" or design_path.is_file():
+        design_runs, _ = load_design_runs(
+            design_path, design_config["selected_run_indices"]
+        )
+        actual_counts = [int(np.count_nonzero(run)) for run in design_runs]
+    if configured_counts == "from_design":
+        if actual_counts is None:
+            raise ValueError("from_design trial counting requires a readable design")
+        trial_counts = actual_counts
+    else:
+        trial_counts = stimuli_per_run_counts(num_runs, configured_counts)
+        if actual_counts is not None and trial_counts != actual_counts:
+            raise ValueError(
+                f"configured per-run trial counts {trial_counts} do not match "
+                f"the design {actual_counts}"
+            )
     keep = trial_keep_mask(
-        num_runs, int(extraction["stimuli_per_run"]), extraction["remove_every_n"]
+        num_runs, trial_counts, extraction["remove_every_n"]
     )
     if keep.shape[0] != data.shape[1]:
         raise ValueError(
-            f"trial rule expects {keep.shape[0]} betas but surface data has {data.shape[1]}"
+            f"design-derived trial rule expects {keep.shape[0]} betas but "
+            f"surface data has {data.shape[1]}"
         )
+
+    retained_condition_ids = None
+    if design_runs is not None:
+        condition_ids = load_design_condition_ids(design_path)
+        if condition_ids is not None:
+            condition_columns = chronological_condition_indices(design_runs)
+            if condition_columns.shape[0] != data.shape[1]:
+                raise ValueError(
+                    f"design has {condition_columns.shape[0]} chronological events "
+                    f"but surface data has {data.shape[1]} beta columns"
+                )
+            retained_condition_ids = condition_ids[condition_columns][keep]
+
     # save_beta_from_fs5.py filters trial columns first, then vertex rows.  The
     # order also preserves its C-contiguous .npy byte representation.
     masked = data[:, keep][mask, :]
@@ -2440,7 +2472,12 @@ def mask_betas(ctx: StageContext) -> List[Path]:
         "num_vertices": int(masked.shape[0]),
     }
     _save_legacy_object_npy(metadata_path, metadata)
-    return [beta_path, metadata_path]
+    outputs = [beta_path, metadata_path]
+    if retained_condition_ids is not None:
+        condition_ids_path = output / f"session{session_label}_condition_ids.npy"
+        np.save(condition_ids_path, retained_condition_ids)
+        outputs.append(condition_ids_path)
+    return outputs
 
 
 def qc_report(ctx: StageContext) -> List[Path]:

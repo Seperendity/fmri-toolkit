@@ -840,7 +840,7 @@ def test_auto_runs_discovers_completed_preprocessing_and_validates_bids_design(
     tmp_path: Path,
 ):
     data = minimal_config(tmp_path)
-    data["beta_extraction"]["stimuli_per_run"] = 1
+    data["beta_extraction"]["stimuli_per_run"] = "from_design"
     design = np.zeros((1, 3, 5, 4), dtype=np.float32)
     design[0, 0, 0, 0] = 1
     design[0, 2, 0, 0] = 1
@@ -877,6 +877,7 @@ def test_auto_runs_discovers_completed_preprocessing_and_validates_bids_design(
 
     assert resolved.data["selection"]["runs"] == ["01", "03"]
     assert resolved.data["glm"]["design"]["selected_run_indices"] == [0, 2]
+    assert resolved.data["beta_extraction"]["stimuli_per_run"] == [1, 1]
     report = json.loads(
         (Path(data["outputs"]["qc_dir"]) / "glm_run_selection.json").read_text()
     )
