@@ -624,6 +624,10 @@ def test_cli_exposes_batch_and_pending_design_workflow():
             "run-batch",
             "--batch",
             "batch.yaml",
+            "--sessions",
+            "03,01",
+            "--from-stage",
+            "bids_validate",
             "--stage",
             "preprocess_func",
             "--force",
@@ -639,6 +643,8 @@ def test_cli_exposes_batch_and_pending_design_workflow():
     assert batch.slice_timing_file == "tcustom_epi.txt"
     assert confirm.handler.__name__ == "_confirm_batch"
     assert attach.handler.__name__ == "_attach_design"
+    assert batch_run.sessions == "03,01"
+    assert batch_run.from_stage == "bids_validate"
     assert batch_run.stage == "preprocess_func"
     assert batch_run.force == "bids_validate"
     assert validate.stage == "preprocess_func"

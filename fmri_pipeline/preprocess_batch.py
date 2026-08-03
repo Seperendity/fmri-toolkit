@@ -129,6 +129,13 @@ PREPARE_INPUT_STAGES = (
     ("bids_validate", bids_validate),
     ("dicom_bids_audit", dicom_bids_audit),
 )
+ROLLING_TOOLCHAIN_STAGES = (
+    "convert_bids",
+    "bids_validate",
+    "anat_fieldmap",
+    "freesurfer_prepare",
+    "preprocess_func",
+)
 
 
 def _sidecar(path: Path) -> Path:
@@ -552,6 +559,13 @@ def build_preprocess_plan(
             "toolchain_fingerprint": _toolchain_fingerprint(
                 first_config, "preprocess_func"
             ),
+            "toolchain_fingerprints": {
+                session: {
+                    stage: _toolchain_fingerprint(configs[session], stage)
+                    for stage in ROLLING_TOOLCHAIN_STAGES
+                }
+                for session in included
+            },
             "policy": {
                 "registration_blocks_later_volume_sessions": False,
                 "registration_required_for_surface": True,

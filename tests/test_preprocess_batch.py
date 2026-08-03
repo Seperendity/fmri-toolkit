@@ -739,6 +739,19 @@ def test_preparation_workers_are_stateless_and_plan_precedes_bids(
 
     monkeypatch.setattr(StateStore, "__init__", tracked_state_store_init)
 
+    fingerprinted = []
+
+    def fake_toolchain_fingerprint(config, stage):
+        session = config.data["selection"]["sessions"][0]
+        fingerprinted.append((session, stage))
+        return f"{session}:{stage}"
+
+    monkeypatch.setattr(
+        preprocess_batch_module,
+        "_toolchain_fingerprint",
+        fake_toolchain_fingerprint,
+    )
+
     def no_op_stage(_context):
         return []
 
@@ -800,6 +813,20 @@ def test_preparation_workers_are_stateless_and_plan_precedes_bids(
     plan = json.loads(
         batch.with_name("batch_preprocess_plan.json").read_text(encoding="utf-8")
     )
+    expected_fingerprints = {
+        session: {
+            stage: f"{session}:{stage}"
+            for stage in preprocess_batch_module.ROLLING_TOOLCHAIN_STAGES
+        }
+        for session in ("ses-01", "ses-02", "ses-03")
+    }
+    assert plan["toolchain_fingerprints"] == expected_fingerprints
+    assert set(fingerprinted) == {
+        (session, stage)
+        for session in expected_fingerprints
+        for stage in preprocess_batch_module.ROLLING_TOOLCHAIN_STAGES
+    }
+    assert plan["toolchain_fingerprint"] == "ses-01:preprocess_func"
     run_tasks = [
         task
         for task in plan["tasks"]
@@ -1011,6 +1038,50 @@ def test_plan_drift_is_rejected_before_any_preparation(tmp_path: Path):
         )
 
     assert not prepare_called
+
+
+def test_toolchain_drift_is_rejected_before_execution(
+    tmp_path: Path, monkeypatch
+):
+    batch = _batch(tmp_path, run_counts=(1, 1))
+    generation = {"value": "initial"}
+
+    def fake_toolchain_fingerprint(config, stage):
+        session = config.data["selection"]["sessions"][0]
+        return f"{generation['value']}:{session}:{stage}"
+
+    monkeypatch.setattr(
+        preprocess_batch_module,
+        "_toolchain_fingerprint",
+        fake_toolchain_fingerprint,
+    )
+    first = run_preprocess_sessions(
+        batch,
+        skip_prepare=True,
+        system_resources=_system(),
+        run_worker=_write_run_outputs,
+        registration_worker=_write_registration,
+    )
+    assert first["valid"] is True
+
+    generation["value"] = "changed"
+    executed = False
+
+    def unexpected_worker(_task):
+        nonlocal executed
+        executed = True
+        raise AssertionError("toolchain drift reached task execution")
+
+    with pytest.raises(ImmutablePlanError, match="disagrees"):
+        run_preprocess_sessions(
+            batch,
+            skip_prepare=True,
+            system_resources=_system(),
+            run_worker=unexpected_worker,
+            registration_worker=unexpected_worker,
+        )
+
+    assert not executed
 
 
 def test_changed_run_phase_invalidates_only_downstream_phases(

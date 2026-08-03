@@ -39,6 +39,14 @@ EXPERIMENT_PROFILES = (
 )
 HEMISPHERES = ("lh", "rh")
 TYPE_D_FILENAME = "TYPED_FITHRF_GLMDENOISE_RR.npy"
+TRIAL_METADATA_REQUIRED_FIELDS = frozenset(
+    {
+        "design_run_index_zero_based",
+        "chronological_trial_in_run",
+        "condition_column",
+        "condition_id",
+    }
+)
 SurfaceRoots = Union[Path, Mapping[str, Path]]
 
 
@@ -325,13 +333,30 @@ def _validate_trial_metadata(
     design: np.ndarray,
     condition_ids: np.ndarray,
 ) -> Tuple[dict, ...]:
-    ordered = sorted(
-        rows,
-        key=lambda row: (
-            int(row["design_run_index_zero_based"]),
-            int(row["chronological_trial_in_run"]),
-        ),
-    )
+    if not isinstance(rows, (list, tuple, np.ndarray)):
+        raise ExperimentError("trial_metadata must be a sequence")
+    validated = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, Mapping):
+            raise ExperimentError(f"trial_metadata row {index} is not a mapping")
+        missing = sorted(TRIAL_METADATA_REQUIRED_FIELDS - set(row))
+        if missing:
+            raise ExperimentError(
+                f"trial_metadata row {index} is missing fields: {missing}"
+            )
+        validated.append(dict(row))
+    try:
+        ordered = sorted(
+            validated,
+            key=lambda row: (
+                int(row["design_run_index_zero_based"]),
+                int(row["chronological_trial_in_run"]),
+            ),
+        )
+    except (TypeError, ValueError) as error:
+        raise ExperimentError(
+            "trial_metadata run and chronological trial fields must be integers"
+        ) from error
     trial_runs, trial_conditions = _chronological_trials(design)
     trial_onsets = _chronological_trial_onsets(design)
     if len(ordered) != trial_conditions.size:

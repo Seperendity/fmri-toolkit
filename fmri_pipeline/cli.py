@@ -159,11 +159,18 @@ def _attach_design(args: argparse.Namespace) -> int:
 
 
 def _run_batch(args: argparse.Namespace) -> int:
+    sessions = (
+        None
+        if args.sessions.strip().lower() == "all"
+        else _parse_glm_session_labels(args.sessions)
+    )
     report = run_batch(
         Path(args.batch),
         args.stage,
         continue_on_error=args.continue_on_error,
         force_stage=args.force,
+        sessions=sessions,
+        start_stage=args.from_stage,
     )
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0 if report["valid"] else 2
@@ -1194,10 +1201,23 @@ def build_parser() -> argparse.ArgumentParser:
     preprocess_sessions.set_defaults(handler=_run_preprocess_sessions)
 
     batch_run = subparsers.add_parser(
-        "run-batch", help="run each confirmed batch session sequentially"
+        "run-batch", help="run selected confirmed batch sessions sequentially"
     )
     batch_run.add_argument("--batch", required=True)
+    batch_run.add_argument(
+        "--sessions",
+        default="all",
+        help="all or comma-separated sessions such as 01,02,03",
+    )
     batch_run.add_argument("--stage", required=True, choices=stage_choices)
+    batch_run.add_argument(
+        "--from-stage",
+        choices=STAGES,
+        help=(
+            "set the included start stage for every selected session; matching "
+            "results may still be reused unless --force is specified"
+        ),
+    )
     batch_run.add_argument("--force", choices=STAGES)
     batch_run.add_argument("--continue-on-error", action="store_true")
     batch_run.set_defaults(handler=_run_batch)

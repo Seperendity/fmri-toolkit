@@ -1341,8 +1341,9 @@ def preprocess_func(ctx: StageContext) -> List[Path]:
 
 
 def validate_design(ctx: StageContext) -> List[Path]:
-    event_paths = [Path(path) for path in write_events_files(ctx.config)]
     design = ctx.config.data["glm"]["design"]
+    condition_ids = load_design_condition_ids(design["path"])
+    event_paths = [Path(path) for path in write_events_files(ctx.config)]
     design_runs, summary = load_design_runs(
         design["path"], design["selected_run_indices"]
     )
@@ -1362,10 +1363,20 @@ def validate_design(ctx: StageContext) -> List[Path]:
         expected_events_per_run=ctx.config.data["beta_extraction"]["stimuli_per_run"],
     )
     path = Path(ctx.outputs["qc_dir"]) / "design_validation.json"
-    return [
-        *event_paths,
-        _write_json(path, {"valid": True, "summary": summary.__dict__, "runs": report}),
-    ]
+    validation = {
+        "valid": True,
+        "summary": summary.__dict__,
+        "runs": report,
+        "condition_ids": (
+            {
+                "provided": True,
+                "count": int(condition_ids.size),
+            }
+            if condition_ids is not None
+            else {"provided": False, "count": 0}
+        ),
+    }
+    return [*event_paths, _write_json(path, validation)]
 
 
 def _processing_mode(ctx: StageContext) -> str:

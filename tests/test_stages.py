@@ -20,6 +20,7 @@ from fmri_pipeline.stages import (
     mask_betas,
     preprocess_func,
     project_func_surface,
+    validate_design,
     validate_image_output,
     validate_preprocess_run_phase_outputs,
     volume_to_surface,
@@ -103,6 +104,35 @@ def test_dicom_audit_rejects_duplicate_run_mapping(tmp_path: Path):
         (Path(data["outputs"]["qc_dir"]) / "dicom_bids_audit.json").read_text()
     )
     assert report["valid"] is False
+
+
+def test_validate_design_rejects_condition_ids_before_writing_events(
+    tmp_path: Path, monkeypatch
+):
+    design_path = tmp_path / "invalid-condition-ids.npy"
+    np.save(
+        design_path,
+        {
+            "design": np.zeros((1, 2, 2), dtype=np.uint8),
+            "condition_ids": np.asarray(["only-one-id"]),
+        },
+    )
+    data = minimal_config(tmp_path)
+    data["glm"]["design"]["path"] = str(design_path)
+    context = StageContext(PipelineConfig.from_dict(data), None, None, "run")
+    events_called = False
+
+    def unexpected_events(_config):
+        nonlocal events_called
+        events_called = True
+        return []
+
+    monkeypatch.setattr(stages_module, "write_events_files", unexpected_events)
+
+    with pytest.raises(ValueError, match="condition_ids shape"):
+        validate_design(context)
+
+    assert not events_called
 
 
 def test_anat_fieldmap_reuses_shared_anatomy_outputs(tmp_path: Path):

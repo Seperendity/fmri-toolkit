@@ -573,23 +573,58 @@ def run_batch(
     target_stage: str,
     continue_on_error: bool = False,
     force_stage: Optional[str] = None,
+    sessions: Optional[Sequence[str]] = None,
+    start_stage: Optional[str] = None,
 ) -> Dict[str, object]:
-    selected_stages(target_stage)
+    stages = selected_stages(target_stage, start_stage)
+    if force_stage and force_stage not in stages:
+        raise ValueError(
+            f"force stage {force_stage!r} is not selected by target "
+            f"{target_stage!r} and start {start_stage!r}"
+        )
     batch_path = Path(batch).expanduser().resolve()
     payload = load_batch(batch_path)
     if payload.get("review", {}).get("session_order") != "confirmed":
         raise ValueError(
             "batch session order is not confirmed; run confirm-batch first"
         )
-    sessions = payload["sessions"]
+    chronological = [str(item["session"]) for item in payload["sessions"]]
+    if sessions is None:
+        requested = list(chronological)
+    else:
+        normalized = set()
+        for value in sessions:
+            token = str(value).strip()
+            if token.lower() == "all":
+                normalized = set(chronological)
+                break
+            token = token.removeprefix("ses-")
+            if not token.isdigit() or int(token) < 1:
+                raise ValueError(f"invalid session label: {value!r}")
+            normalized.add(f"ses-{int(token):02d}")
+        if not normalized:
+            raise ValueError("at least one batch session must be selected")
+        missing = sorted(normalized.difference(chronological))
+        if missing:
+            raise ValueError(
+                "requested sessions are absent from the batch: "
+                + ", ".join(missing)
+            )
+        requested = [session for session in chronological if session in normalized]
+    selected_items = [
+        item for item in payload["sessions"] if item["session"] in requested
+    ]
     results = []
-    for item in sessions:
+    for item in selected_items:
         config = PipelineConfig.from_file(item["config"])
         orchestrator = Orchestrator(config)
         run_id = f"{payload['subject']}-{item['session']}"
         try:
             identifier = orchestrator.run(
-                target_stage=target_stage, run_id=run_id, force_stage=force_stage,
+                target_stage=target_stage,
+                start_stage=start_stage,
+                run_id=run_id,
+                force_stage=force_stage,
             )
             results.append(
                 {
@@ -613,10 +648,12 @@ def run_batch(
             orchestrator.close()
     report = {
         "batch": str(batch_path),
+        "requested_sessions": requested,
+        "start_stage": start_stage,
         "target_stage": target_stage,
         "force_stage": force_stage,
         "results": results,
-        "valid": len(results) == len(sessions)
+        "valid": len(results) == len(selected_items)
         and all(item["status"] == "completed" for item in results),
     }
     _json_dump(batch_path.with_name(f"batch_run_{target_stage}.json"), report)

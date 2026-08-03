@@ -213,6 +213,16 @@ def test_design_rejects_trial_onset_metadata_drift(tmp_path: Path):
         load_experiment_design(experiment.source_path, surface_root)
 
 
+def test_design_rejects_missing_trial_metadata_fields(tmp_path: Path):
+    experiment, surface_root = _synthetic_experiment(tmp_path)
+    payload = np.load(experiment.source_path, allow_pickle=True).item()
+    payload["trial_metadata"][0].pop("condition_id")
+    np.save(experiment.source_path, payload)
+
+    with pytest.raises(ExperimentError, match="missing fields.*condition_id"):
+        load_experiment_design(experiment.source_path, surface_root)
+
+
 def test_fixed_profile_is_optional_and_rejects_other_experiments(tmp_path: Path):
     experiment, surface_root = _synthetic_experiment(tmp_path)
 

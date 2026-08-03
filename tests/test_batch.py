@@ -12,6 +12,7 @@ from fmri_pipeline.batch import (
     confirm_batch,
     discover_session_directories,
     load_batch,
+    run_batch,
     session_candidate,
 )
 from fmri_pipeline.config import PipelineConfig
@@ -406,3 +407,88 @@ def test_batch_manifest_rejects_manual_session_reordering(tmp_path):
 
     with pytest.raises(ValueError, match="chronological"):
         load_batch(batch_path)
+
+
+def test_run_batch_filters_sessions_and_passes_start_stage(
+    tmp_path, monkeypatch
+):
+    data_root = tmp_path / "raw"
+    candidates = [
+        _candidate(
+            data_root / f"scan_2025060{day}_120000",
+            f"2025060{day}120000000000",
+            t1=day == 7,
+        )
+        for day in (7, 8, 9)
+    ]
+    batch_path = _build_batch(tmp_path, candidates, "selected-run")
+    confirm_batch(batch_path, "Reviewer")
+
+    calls = []
+
+    class FakeOrchestrator:
+        def __init__(self, config):
+            self.config = config
+
+        def run(self, **kwargs):
+            session = self.config.data["selection"]["sessions"][0]
+            calls.append((session, kwargs))
+            return kwargs["run_id"]
+
+        def close(self):
+            return None
+
+    monkeypatch.setattr("fmri_pipeline.batch.Orchestrator", FakeOrchestrator)
+
+    report = run_batch(
+        batch_path,
+        "project_func_surface",
+        sessions=["ses-02", "01", "02"],
+        start_stage="validate_design",
+    )
+
+    assert [session for session, _ in calls] == ["ses-01", "ses-02"]
+    assert all(
+        call == {
+            "target_stage": "project_func_surface",
+            "start_stage": "validate_design",
+            "run_id": f"sub-05-{session}",
+            "force_stage": None,
+        }
+        for session, call in calls
+    )
+    assert report["requested_sessions"] == ["ses-01", "ses-02"]
+    assert report["start_stage"] == "validate_design"
+    assert report["valid"]
+
+
+def test_run_batch_rejects_invalid_selection_and_stage_boundaries(tmp_path):
+    data_root = tmp_path / "raw"
+    batch_path = _build_batch(
+        tmp_path,
+        [
+            _candidate(
+                data_root / "scan_20250607_120000",
+                "20250607120000000000",
+                t1=True,
+            )
+        ],
+        "invalid-selection",
+    )
+    confirm_batch(batch_path, "Reviewer")
+
+    with pytest.raises(ValueError, match="absent from the batch"):
+        run_batch(batch_path, "validate_design", sessions=["02"])
+    with pytest.raises(ValueError, match="occurs after target"):
+        run_batch(
+            batch_path,
+            "validate_design",
+            start_stage="project_func_surface",
+        )
+    with pytest.raises(ValueError, match="not selected"):
+        run_batch(
+            batch_path,
+            "project_func_surface",
+            start_stage="validate_design",
+            force_stage="convert_bids",
+        )
