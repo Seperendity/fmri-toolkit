@@ -37,7 +37,7 @@ from glm_beta.glmsingle_cross_session import (
 )
 
 
-MANIFEST_SCHEMA_VERSION = 2
+MANIFEST_SCHEMA_VERSION = 3
 
 
 class CrossSessionOutputLockError(ExperimentError):
@@ -660,7 +660,9 @@ def export_masked_betas(
 
     condition_means = np.column_stack(
         [
-            masked[:, np.asarray(indices, dtype=np.int64)].mean(axis=1)
+            masked[
+                :, np.asarray(indices, dtype=np.int64)[indices >= 0]
+            ].mean(axis=1)
             for indices in experiment.condition_trial_indices
         ]
     )
@@ -674,7 +676,11 @@ def export_masked_betas(
     metadata_values = {
         "condition_ids.npy": np.asarray(experiment.condition_ids, dtype=str),
         "condition_trial_indices.npy": experiment.condition_trial_indices,
+        "condition_repetitions.npy": experiment.condition_repetitions,
         "trial_metadata.npy": np.asarray(experiment.trial_metadata, dtype=object),
+        "excluded_trial_metadata.npy": np.asarray(
+            experiment.excluded_trial_metadata, dtype=object
+        ),
         "run_metadata.npy": np.asarray(experiment.run_metadata, dtype=object),
     }
     for filename, value in metadata_values.items():

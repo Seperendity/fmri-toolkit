@@ -39,6 +39,12 @@ Implementation status as of 2026-07-30:
   `sub04-20260723` validation: shape `(81, 224, 1701)`, 5103 trials, nine
   sessions with run counts `[9, 12, 10, 9, 9, 9, 8, 6, 9]`, SHA-256
   `b93b0e8fe67625bfbc9524f12d5fb8ac14965f524db96bd5ffbbb87a9ee0b234`;
+- the actual-onset sub-04 global design passes
+  `sub04-20260723-actual-onsets` validation: the same shape and session run
+  counts, 5101 trials, 79 runs with 63 events, two runs with 62 events, 1699
+  conditions repeated three times, two conditions repeated twice, and two
+  audited exclusions, SHA-256
+  `9f0af77fd9462750f61cfb28af9ff6e02ee57cced30e2d46d72cd04cdc85339d`;
 - real-data numerical equivalence and continued telemetry calibration remain
   Step 7 rollout work and are not represented as timing-sensitive CI tests.
 
@@ -455,7 +461,7 @@ Cross-session mode is one scientific model, not parallel independent models:
 - fit LH and RH sequentially initially;
 - reject concurrent writers to the same resolved output root;
 - resume a hemisphere only when Type-D and `DESIGNINFO.npy` SHA-256 identities
-  match the schema-2 manifest; quarantine mismatches before recomputation;
+  match the schema-3 manifest; quarantine mismatches before recomputation;
 - tie raw and smoothed surface-beta identities to the current Type-D hash;
 - split exported betas by frozen offsets without changing global trial order;
 - write an atomic analysis manifest and `batch_glm_cross_session.json`;
@@ -467,7 +473,10 @@ the existing session-private surface roots without staging or copying files.
 Cross-session outputs default to
 `<batch workdir>/glm_cross_session/<subject>`, separate from single-session
 outputs. The default profile is `generic`; `sub04-20260723` enables the fixed
-81-run/224-TR/1701-condition and fsaverage5 mask checks.
+81-run/224-TR/1701-condition, 5103-trial planned-design checks.
+`sub04-20260723-actual-onsets` keeps the same acquisition geometry and mask
+checks while requiring the reviewed 5101-trial repetition and exclusion
+distribution.
 
 The default CV policy is leave-one-session-out with at least two sessions. A
 one-session request uses single-session mode.
@@ -512,7 +521,7 @@ fmri-agent run-glm-cross-session \
   --subject sub-04 \
   --sessions 01,02,03,04,05,06,07,08,09 \
   --global-design <GLOBAL_DESIGN.npy> \
-  --profile sub04-20260723
+  --profile sub04-20260723-actual-onsets
 ```
 
 CLI overrides take precedence over batch defaults. The configured policy is

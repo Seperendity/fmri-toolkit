@@ -23,9 +23,20 @@ EXPECTED_SESSIONS = 9
 EXPECTED_VERTICES = 10242
 EXPECTED_MASKED_VERTICES = 2374
 EXPECTED_SESSION_RUN_COUNTS = [9, 12, 10, 9, 9, 9, 8, 6, 9]
+SUB04_ACTUAL_ONSETS_TRIALS = 5101
+SUB04_ACTUAL_ONSETS_SHORT_RUN_INDICES = (30, 58)
+SUB04_ACTUAL_ONSETS_SHORT_RUN_EVENTS = 62
+SUB04_ACTUAL_ONSETS_REPETITIONS = {2: 2, 3: 1699}
+SUB04_ACTUAL_ONSETS_SESSION_SPANS = {2: 2, 3: 1699}
+SUB04_ACTUAL_ONSETS_EXCLUDED_TRIALS = 2
 GENERIC_PROFILE = "generic"
 SUB04_20260723_PROFILE = "sub04-20260723"
-EXPERIMENT_PROFILES = (GENERIC_PROFILE, SUB04_20260723_PROFILE)
+SUB04_20260723_ACTUAL_ONSETS_PROFILE = "sub04-20260723-actual-onsets"
+EXPERIMENT_PROFILES = (
+    GENERIC_PROFILE,
+    SUB04_20260723_PROFILE,
+    SUB04_20260723_ACTUAL_ONSETS_PROFILE,
+)
 HEMISPHERES = ("lh", "rh")
 TYPE_D_FILENAME = "TYPED_FITHRF_GLMDENOISE_RR.npy"
 SurfaceRoots = Union[Path, Mapping[str, Path]]
@@ -65,7 +76,9 @@ class ExperimentDesign:
     run_specs: Tuple[RunSpec, ...]
     run_metadata: Tuple[dict, ...]
     trial_metadata: Tuple[dict, ...]
+    excluded_trial_metadata: Tuple[dict, ...]
     condition_trial_indices: np.ndarray
+    condition_repetitions: np.ndarray
     session_offsets: Tuple[dict, ...]
     tr: float
     stimdur: float
@@ -274,7 +287,7 @@ def _chronological_trial_onsets(design: np.ndarray) -> np.ndarray:
 
 def build_condition_trial_indices(
     design: np.ndarray, expected_repetitions: Optional[int] = None
-) -> np.ndarray:
+) -> Tuple[np.ndarray, np.ndarray]:
     if expected_repetitions is not None and expected_repetitions < 1:
         raise ValueError("expected_repetitions must be positive when provided")
     _, conditions = _chronological_trials(design)
@@ -286,12 +299,11 @@ def build_condition_trial_indices(
         raise ExperimentError(
             f"{len(inactive)} condition columns have no trials"
         )
+    repetitions = np.asarray(
+        [len(trials) for trials in grouped], dtype=np.int64
+    )
     invalid = (
-        [
-            index
-            for index, trials in enumerate(grouped)
-            if len(trials) != expected_repetitions
-        ]
+        np.flatnonzero(repetitions != expected_repetitions).tolist()
         if expected_repetitions is not None
         else []
     )
@@ -299,13 +311,13 @@ def build_condition_trial_indices(
         raise ExperimentError(
             f"{len(invalid)} conditions do not have {expected_repetitions} trials"
         )
-    counts = {len(trials) for trials in grouped}
-    if len(counts) == 1:
-        return np.asarray(grouped, dtype=np.int64)
-    result = np.empty(len(grouped), dtype=object)
-    for index, trials in enumerate(grouped):
-        result[index] = np.asarray(trials, dtype=np.int64)
-    return result
+    max_repetitions = int(repetitions.max())
+    indices = np.full(
+        (design.shape[2], max_repetitions), -1, dtype=np.int64
+    )
+    for condition, trials in enumerate(grouped):
+        indices[condition, : len(trials)] = trials
+    return indices, repetitions
 
 
 def _validate_trial_metadata(
@@ -347,6 +359,29 @@ def _validate_trial_metadata(
         if str(row["condition_id"]) != str(condition_ids[condition]):
             raise ExperimentError(f"trial {trial_index}: condition ID mismatch")
     return tuple(dict(row) for row in ordered)
+
+
+def _validate_excluded_trial_metadata(
+    rows: object, condition_ids: np.ndarray
+) -> Tuple[dict, ...]:
+    if rows is None:
+        return ()
+    if not isinstance(rows, (list, tuple, np.ndarray)):
+        raise ExperimentError("excluded_trial_metadata must be a sequence")
+    valid_condition_ids = {str(value) for value in condition_ids}
+    validated = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, Mapping):
+            raise ExperimentError(
+                f"excluded_trial_metadata row {index} is not a mapping"
+            )
+        condition_id = str(row.get("condition_id", ""))
+        if not condition_id or condition_id not in valid_condition_ids:
+            raise ExperimentError(
+                f"excluded trial {index} has an unknown condition_id"
+            )
+        validated.append(dict(row))
+    return tuple(validated)
 
 
 def _session_offsets(
@@ -498,8 +533,11 @@ def load_experiment_design(
     trial_metadata = _validate_trial_metadata(
         payload["trial_metadata"], design, condition_ids
     )
+    excluded_trial_metadata = _validate_excluded_trial_metadata(
+        payload.get("excluded_trial_metadata"), condition_ids
+    )
     expected_repetitions = 3 if profile == SUB04_20260723_PROFILE else None
-    condition_trial_indices = build_condition_trial_indices(
+    condition_trial_indices, condition_repetitions = build_condition_trial_indices(
         design, expected_repetitions=expected_repetitions
     )
     offsets = _session_offsets(design, indicator, run_specs)
@@ -539,6 +577,104 @@ def load_experiment_design(
                 raise ExperimentError(
                     f"condition {condition} does not span three sessions"
                 )
+    elif profile == SUB04_20260723_ACTUAL_ONSETS_PROFILE:
+        expected_events = [EXPECTED_EVENTS_PER_RUN] * EXPECTED_RUNS
+        for run_index in SUB04_ACTUAL_ONSETS_SHORT_RUN_INDICES:
+            expected_events[run_index] = SUB04_ACTUAL_ONSETS_SHORT_RUN_EVENTS
+        repetition_values, repetition_counts = np.unique(
+            condition_repetitions, return_counts=True
+        )
+        repetition_distribution = dict(
+            zip(
+                repetition_values.astype(int).tolist(),
+                repetition_counts.astype(int).tolist(),
+            )
+        )
+        condition_session_counts = np.asarray(
+            [
+                np.unique(
+                    indicator.ravel()[
+                        np.flatnonzero(design[:, :, condition].sum(axis=1))
+                    ]
+                ).size
+                for condition in range(design.shape[2])
+            ],
+            dtype=np.int64,
+        )
+        span_values, span_counts = np.unique(
+            condition_session_counts, return_counts=True
+        )
+        span_distribution = dict(
+            zip(
+                span_values.astype(int).tolist(),
+                span_counts.astype(int).tolist(),
+            )
+        )
+        actual = (
+            design.shape,
+            int(design.sum()),
+            int(sessions.size),
+            events_per_run.tolist(),
+            [len(offset["run_indices_zero_based"]) for offset in offsets],
+            repetition_distribution,
+            span_distribution,
+            len(excluded_trial_metadata),
+        )
+        expected = (
+            (EXPECTED_RUNS, EXPECTED_TIMEPOINTS, EXPECTED_CONDITIONS),
+            SUB04_ACTUAL_ONSETS_TRIALS,
+            EXPECTED_SESSIONS,
+            expected_events,
+            EXPECTED_SESSION_RUN_COUNTS,
+            SUB04_ACTUAL_ONSETS_REPETITIONS,
+            SUB04_ACTUAL_ONSETS_SESSION_SPANS,
+            SUB04_ACTUAL_ONSETS_EXCLUDED_TRIALS,
+        )
+        if actual != expected:
+            raise ExperimentError(
+                "design does not match the actual-onset sub-04 experiment: "
+                f"{actual}"
+            )
+        if tr != 1.5 or stimdur != 3.0:
+            raise ExperimentError("TR/stimdur must be 1.5/3.0 seconds")
+        short_condition_ids = {
+            str(condition_ids[index])
+            for index in np.flatnonzero(
+                condition_repetitions == min(SUB04_ACTUAL_ONSETS_REPETITIONS)
+            )
+        }
+        excluded_condition_ids = {
+            str(row["condition_id"]) for row in excluded_trial_metadata
+        }
+        if excluded_condition_ids != short_condition_ids:
+            raise ExperimentError(
+                "excluded trials do not match the two-repeat conditions"
+            )
+        try:
+            excluded_runs = {
+                (
+                    _surface_session_label(
+                        row["acquired_session"],
+                        int(str(row["acquired_session"]).split("-")[-1]),
+                    ),
+                    int(row["acquired_run_in_session"]),
+                )
+                for row in excluded_trial_metadata
+            }
+        except (KeyError, TypeError, ValueError) as error:
+            raise ExperimentError(
+                "excluded trials have invalid session/run metadata"
+            ) from error
+        short_runs = {
+            (run_specs[index].session_label, run_specs[index].run_index)
+            for index in np.flatnonzero(
+                events_per_run == SUB04_ACTUAL_ONSETS_SHORT_RUN_EVENTS
+            )
+        }
+        if excluded_runs != short_runs:
+            raise ExperimentError(
+                "excluded trials do not match the two 62-event runs"
+            )
 
     return ExperimentDesign(
         profile=profile,
@@ -551,7 +687,9 @@ def load_experiment_design(
         run_specs=run_specs,
         run_metadata=run_metadata,
         trial_metadata=trial_metadata,
+        excluded_trial_metadata=excluded_trial_metadata,
         condition_trial_indices=condition_trial_indices,
+        condition_repetitions=condition_repetitions,
         session_offsets=offsets,
         tr=tr,
         stimdur=stimdur,
@@ -603,7 +741,7 @@ def validate_surface_inputs(
                     "sha256": _sha256(path) if content_hash else None,
                 }
             )
-    if experiment.profile == SUB04_20260723_PROFILE:
+    if experiment.profile != GENERIC_PROFILE:
         for hemisphere, (shape, _) in geometry.items():
             if shape != (EXPECTED_VERTICES, 1, 1):
                 raise ExperimentError(
@@ -620,6 +758,18 @@ def validate_surface_inputs(
     }
 
 
+def _repetition_summary(repetitions: np.ndarray) -> dict:
+    values, counts = np.unique(repetitions, return_counts=True)
+    return {
+        "min": int(repetitions.min()),
+        "max": int(repetitions.max()),
+        "distribution": {
+            str(int(value)): int(count)
+            for value, count in zip(values, counts)
+        },
+    }
+
+
 def experiment_summary(experiment: ExperimentDesign, surface_check: dict) -> dict:
     return {
         "valid": True,
@@ -633,9 +783,10 @@ def experiment_summary(experiment: ExperimentDesign, surface_check: dict) -> dic
             experiment.design.sum(axis=(1, 2)).astype(int)
         ).tolist(),
         "trials": experiment.trials,
-        "condition_repetitions": np.unique(
-            experiment.design.sum(axis=(0, 1)).astype(int)
-        ).tolist(),
+        "condition_repetitions": _repetition_summary(
+            experiment.condition_repetitions
+        ),
+        "excluded_trials": len(experiment.excluded_trial_metadata),
         "sessions": int(np.unique(experiment.session_indicator).size),
         "session_run_counts": [
             len(offset["run_indices_zero_based"])

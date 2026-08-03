@@ -5,9 +5,11 @@ import nibabel as nib
 import numpy as np
 import pytest
 
+import glm_beta.glmsingle_cross_session as cross_session
 from fmri_pipeline.runtime import SubjectWorkdirLock
 from glm_beta.glmsingle_cross_session import (
     SUB04_20260723_PROFILE,
+    SUB04_20260723_ACTUAL_ONSETS_PROFILE,
     ExperimentError,
     build_condition_trial_indices,
     experiment_summary,
@@ -25,11 +27,17 @@ from glm_beta.glmsingle_cross_session_runner import (
 )
 
 
-def _synthetic_experiment(tmp_path: Path):
+def _synthetic_experiment(
+    tmp_path: Path,
+    *,
+    repeats=(3, 3),
+    excluded_trial_metadata=(),
+):
     surface_root = tmp_path / "surface"
     design = np.zeros((3, 5, 2), dtype=np.uint8)
-    design[:, 1, 0] = 1
-    design[:, 3, 1] = 1
+    for condition, count in enumerate(repeats):
+        for run_index in range(count):
+            design[run_index, 1 + condition * 2, condition] = 1
     condition_ids = np.asarray(["condition-a", "condition-b"], dtype=object)
     run_metadata = []
     trial_metadata = []
@@ -43,9 +51,11 @@ def _synthetic_experiment(tmp_path: Path):
                 "acquired_run_in_session": 1,
             }
         )
-        for trial_in_run, (onset, condition) in enumerate(
-            [(1, 0), (3, 1)], start=1
-        ):
+        onset_rows, condition_columns = np.nonzero(design[run_index])
+        order = np.argsort(onset_rows, kind="stable")
+        for trial_in_run, event_index in enumerate(order, start=1):
+            onset = int(onset_rows[event_index])
+            condition = int(condition_columns[event_index])
             trial_metadata.append(
                 {
                     "design_run_index_zero_based": run_index,
@@ -80,6 +90,7 @@ def _synthetic_experiment(tmp_path: Path):
         "xvalscheme": xvalscheme,
         "run_metadata": run_metadata,
         "trial_metadata": trial_metadata,
+        "excluded_trial_metadata": list(excluded_trial_metadata),
         "tr": 1.5,
         "stimdur": 3.0,
     }
@@ -166,6 +177,7 @@ def test_design_mapping_and_surface_validation(tmp_path: Path):
         [0, 2, 4],
         [1, 3, 5],
     ]
+    assert experiment.condition_repetitions.tolist() == [3, 3]
     assert [row["start"] for row in experiment.session_offsets] == [0, 2, 4]
 
     surface = validate_surface_inputs(experiment)
@@ -174,6 +186,12 @@ def test_design_mapping_and_surface_validation(tmp_path: Path):
     assert summary["conditions"] == 2
     assert summary["trials"] == 6
     assert summary["surface_files"] == 6
+    assert summary["condition_repetitions"] == {
+        "min": 3,
+        "max": 3,
+        "distribution": {"3": 2},
+    }
+    assert summary["excluded_trials"] == 0
 
 
 def test_condition_trial_indices_reject_incomplete_repeats():
@@ -205,17 +223,131 @@ def test_fixed_profile_is_optional_and_rejects_other_experiments(tmp_path: Path)
             profile=SUB04_20260723_PROFILE,
         )
 
+    with pytest.raises(
+        ExperimentError, match="actual-onset sub-04 experiment"
+    ):
+        load_experiment_design(
+            experiment.source_path,
+            surface_root,
+            profile=SUB04_20260723_ACTUAL_ONSETS_PROFILE,
+        )
+
+
+def test_actual_profile_accepts_reviewed_variable_repetitions(
+    tmp_path: Path, monkeypatch
+):
+    excluded = {
+        "acquired_session": "session-03",
+        "acquired_run_in_session": 1,
+        "condition_id": "condition-b",
+        "exclusion_reason": "synthetic truncated presentation",
+    }
+    experiment, surface_root = _synthetic_experiment(
+        tmp_path,
+        repeats=(3, 2),
+        excluded_trial_metadata=[excluded],
+    )
+    expected = {
+        "EXPECTED_RUNS": 3,
+        "EXPECTED_TIMEPOINTS": 5,
+        "EXPECTED_CONDITIONS": 2,
+        "EXPECTED_EVENTS_PER_RUN": 2,
+        "EXPECTED_SESSIONS": 3,
+        "EXPECTED_SESSION_RUN_COUNTS": [1, 1, 1],
+        "SUB04_ACTUAL_ONSETS_TRIALS": 5,
+        "SUB04_ACTUAL_ONSETS_SHORT_RUN_INDICES": (2,),
+        "SUB04_ACTUAL_ONSETS_SHORT_RUN_EVENTS": 1,
+        "SUB04_ACTUAL_ONSETS_REPETITIONS": {2: 1, 3: 1},
+        "SUB04_ACTUAL_ONSETS_SESSION_SPANS": {2: 1, 3: 1},
+        "SUB04_ACTUAL_ONSETS_EXCLUDED_TRIALS": 1,
+    }
+    for name, value in expected.items():
+        monkeypatch.setattr(cross_session, name, value)
+
+    reviewed = load_experiment_design(
+        experiment.source_path,
+        surface_root,
+        profile=SUB04_20260723_ACTUAL_ONSETS_PROFILE,
+    )
+
+    assert reviewed.trials == 5
+    assert reviewed.condition_repetitions.tolist() == [3, 2]
+    assert reviewed.excluded_trial_metadata == (excluded,)
+
 
 def test_generic_condition_indices_allow_variable_repetitions():
     design = np.zeros((3, 4, 2), dtype=np.uint8)
     design[:, 0, 0] = 1
     design[:2, 1, 1] = 1
 
-    indices = build_condition_trial_indices(design)
+    indices, repetitions = build_condition_trial_indices(design)
 
-    assert indices.dtype == object
-    assert indices[0].tolist() == [0, 2, 4]
-    assert indices[1].tolist() == [1, 3]
+    assert indices.tolist() == [[0, 2, 4], [1, 3, -1]]
+    assert indices.dtype == np.int64
+    assert repetitions.tolist() == [3, 2]
+
+
+def test_variable_repetitions_export_numeric_indices_and_audit(tmp_path: Path):
+    excluded = {
+        "acquired_session": "session-03",
+        "acquired_run_in_session": 1,
+        "condition_id": "condition-b",
+        "exclusion_reason": "synthetic truncated presentation",
+    }
+    experiment, _ = _synthetic_experiment(
+        tmp_path,
+        repeats=(3, 2),
+        excluded_trial_metadata=[excluded],
+    )
+    output_root = tmp_path / "output"
+    smoothed_paths = {}
+    for hemi_index, hemisphere in enumerate(("lh", "rh")):
+        path = output_root / f"{hemisphere}.smoothed.nii.gz"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        values = np.arange(20, dtype=np.float32).reshape(4, 1, 1, 5)
+        nib.save(nib.Nifti1Image(values + hemi_index * 100, np.eye(4)), path)
+        smoothed_paths[hemisphere] = path
+
+    subjects_dir = tmp_path / "subjects"
+    _write_mask(
+        subjects_dir / "fsaverage5/label/lh.nsdgeneral.mgz",
+        [1, 1, 0, 0],
+    )
+    _write_mask(
+        subjects_dir / "fsaverage5/label/rh.nsdgeneral.mgz",
+        [0, 0, 1, 1],
+    )
+    exports = export_masked_betas(
+        experiment,
+        output_root,
+        smoothed_paths,
+        subjects_dir=subjects_dir,
+        subject="sub-04",
+    )
+
+    destination = output_root / "masked_betas/full/sub-04/fsaverage5"
+    global_betas = np.load(destination / "global_betas.npy")
+    condition_means = np.load(destination / "condition_mean_betas.npy")
+    condition_indices = np.load(
+        destination / "condition_trial_indices.npy"
+    )
+    repetitions = np.load(destination / "condition_repetitions.npy")
+    excluded_rows = np.load(
+        destination / "excluded_trial_metadata.npy", allow_pickle=True
+    ).tolist()
+
+    assert exports["global_shape"] == [4, 5]
+    assert global_betas.shape == (4, 5)
+    assert condition_indices.dtype == np.int64
+    assert condition_indices.tolist() == [[0, 2, 4], [1, 3, -1]]
+    assert repetitions.tolist() == [3, 2]
+    assert excluded_rows == [excluded]
+    for condition, count in enumerate(repetitions):
+        trials = condition_indices[condition, :count]
+        assert np.allclose(
+            condition_means[:, condition],
+            global_betas[:, trials].mean(axis=1),
+        )
 
 
 def test_fit_is_atomic_and_recovers_valid_typed_output(tmp_path: Path):
