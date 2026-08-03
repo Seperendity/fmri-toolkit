@@ -38,7 +38,7 @@ Issues = "https://github.com/Seperendity/fmri-toolkit/issues"
 fmri-agent = "fmri_pipeline.cli:main"
 
 [tool.setuptools.packages.find]
-include = ["fmri_pipeline*"]
+include = ["fmri_pipeline*", "glm_beta*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

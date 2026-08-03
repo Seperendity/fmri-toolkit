@@ -416,81 +416,118 @@ def dicom_bids_audit(ctx: StageContext) -> List[Path]:
     return [path]
 
 
-def anat_fieldmap(ctx: StageContext) -> List[Path]:
-    resolver = ctx.resolver
+def shared_anatomy_output_paths(ctx: StageContext) -> List[Path]:
+    output = _anatomy_preproc_dir(ctx)
+    return [
+        output / "T1_brain.nii.gz",
+        output / "T1_brain_mixeltype.nii.gz",
+        output / "T1_brain_pve_0.nii.gz",
+        output / "T1_brain_pve_1.nii.gz",
+        output / "T1_brain_pve_2.nii.gz",
+        output / "T1_brain_pveseg.nii.gz",
+        output / "T1_brain_restore.nii.gz",
+        output / "T1_brain_seg.nii.gz",
+        output / "T1_wmseg.nii.gz",
+        output / "T1_gm_mask.nii.gz",
+    ]
+
+
+def session_fieldmap_output_paths(ctx: StageContext) -> List[Path]:
+    output = _session_fieldmap_dir(ctx)
+    return [
+        output / "fmap_mag_brain1.nii.gz",
+        output / "fmap_mag_brain.nii.gz",
+        output / "fmap_rads.nii.gz",
+    ]
+
+
+def prepare_shared_anatomy(ctx: StageContext) -> List[Path]:
+    """Prepare or validate the subject-level anatomy exactly once."""
     t1 = _processing_t1(ctx)
+    outputs = shared_anatomy_output_paths(ctx)
+    shared = _t1_selector(ctx)["strategy"] == "shared_session_preprocessed"
+    if shared:
+        _require([t1, *outputs], "shared anatomy")
+        return outputs
+    if all(path.exists() for path in outputs) and not ctx.overwrite:
+        return outputs
+
+    output = _anatomy_preproc_dir(ctx)
+    output.mkdir(parents=True, exist_ok=True)
+    anat_brain = outputs[0]
+    fast_prefix = output / "T1_brain"
+    wmseg = outputs[-2]
+    gmseg = outputs[-1]
+    anatomical = ctx.config.data["anatomical"]
+    ctx.runner.run(
+        [
+            "bet2",
+            str(t1),
+            str(anat_brain),
+            "-f",
+            str(anatomical["bet_fraction"]),
+        ]
+    )
+    ctx.runner.run(
+        [
+            "fast",
+            "-B",
+            "-I",
+            "10",
+            "-l",
+            "10",
+            "-o",
+            str(fast_prefix),
+            str(anat_brain),
+        ]
+    )
+    ctx.runner.run(
+        [
+            "fslmaths",
+            str(output / "T1_brain_pve_2.nii.gz"),
+            "-thr",
+            str(anatomical["wm_threshold"]),
+            "-bin",
+            str(wmseg),
+        ]
+    )
+    ctx.runner.run(
+        [
+            "fslmaths",
+            str(output / "T1_brain_pve_1.nii.gz"),
+            "-thr",
+            str(anatomical["gm_threshold"]),
+            "-bin",
+            str(gmseg),
+        ]
+    )
+    return _require(outputs, "shared anatomy")
+
+
+def prepare_session_fieldmap(ctx: StageContext) -> List[Path]:
+    """Prepare the field map owned by one session."""
+    _require(shared_anatomy_output_paths(ctx), "shared anatomy")
+    resolver = ctx.resolver
     magnitude = resolver.one(
-        subject=ctx.subject, session=ctx.session, datatype="fmap", suffix="magnitude1"
+        subject=ctx.subject,
+        session=ctx.session,
+        datatype="fmap",
+        suffix="magnitude1",
     )
     phasediff = resolver.one(
-        subject=ctx.subject, session=ctx.session, datatype="fmap", suffix="phasediff"
+        subject=ctx.subject,
+        session=ctx.session,
+        datatype="fmap",
+        suffix="phasediff",
     )
     output = _session_fieldmap_dir(ctx)
     output.mkdir(parents=True, exist_ok=True)
-    anatomy_output = _anatomy_preproc_dir(ctx)
-    anat_brain = anatomy_output / "T1_brain.nii.gz"
-    fast_prefix = anatomy_output / "T1_brain"
-    wmseg = anatomy_output / "T1_wmseg.nii.gz"
-    gmseg = anatomy_output / "T1_gm_mask.nii.gz"
-    fmap_brain1 = output / "fmap_mag_brain1.nii.gz"
-    fmap_brain = output / "fmap_mag_brain.nii.gz"
-    fmap_rads = output / "fmap_rads.nii.gz"
-    anatomy_expected = [
-        anat_brain,
-        anatomy_output / "T1_brain_mixeltype.nii.gz",
-        anatomy_output / "T1_brain_pve_0.nii.gz",
-        anatomy_output / "T1_brain_pve_1.nii.gz",
-        anatomy_output / "T1_brain_pve_2.nii.gz",
-        anatomy_output / "T1_brain_pveseg.nii.gz",
-        anatomy_output / "T1_brain_restore.nii.gz",
-        anatomy_output / "T1_brain_seg.nii.gz",
-        wmseg,
-        gmseg,
-    ]
-    expected = [*anatomy_expected, fmap_brain1, fmap_brain, fmap_rads]
-    shared = _t1_selector(ctx)["strategy"] == "shared_session_preprocessed"
-    if shared:
-        _require([t1, *anatomy_expected], "shared anatomy")
-    if all(path.exists() for path in expected) and not ctx.overwrite:
-        return expected
+    outputs = session_fieldmap_output_paths(ctx)
+    if all(path.exists() for path in outputs) and not ctx.overwrite:
+        return outputs
+
+    fmap_brain1, fmap_brain, fmap_rads = outputs
     anatomical = ctx.config.data["anatomical"]
-    if not shared:
-        ctx.runner.run(
-            ["bet2", str(t1), str(anat_brain), "-f", str(anatomical["bet_fraction"]),]
-        )
-        ctx.runner.run(
-            [
-                "fast",
-                "-B",
-                "-I",
-                "10",
-                "-l",
-                "10",
-                "-o",
-                str(fast_prefix),
-                str(anat_brain),
-            ]
-        )
-        ctx.runner.run(
-            [
-                "fslmaths",
-                str(anatomy_output / "T1_brain_pve_2.nii.gz"),
-                "-thr",
-                str(anatomical["wm_threshold"]),
-                "-bin",
-                str(wmseg),
-            ]
-        )
-        ctx.runner.run(
-            [
-                "fslmaths",
-                str(anatomy_output / "T1_brain_pve_1.nii.gz"),
-                "-thr",
-                str(anatomical["gm_threshold"]),
-                "-bin",
-                str(gmseg),
-            ]
-        )
     ctx.runner.run(
         [
             "bet2",
@@ -512,7 +549,15 @@ def anat_fieldmap(ctx: StageContext) -> List[Path]:
             str(delta_te),
         ]
     )
-    return _require(expected, "anat_fieldmap")
+    return _require(outputs, "session fieldmap")
+
+
+def anat_fieldmap(ctx: StageContext) -> List[Path]:
+    """Backward-compatible wrapper for anatomy and session field-map setup."""
+    anatomy = prepare_shared_anatomy(ctx)
+    fieldmap = prepare_session_fieldmap(ctx)
+    return [*anatomy, *fieldmap]
+
 
 
 def freesurfer_prepare(ctx: StageContext) -> List[Path]:
@@ -560,7 +605,334 @@ def _selected_bold(ctx: StageContext) -> List[Path]:
     ]
 
 
-def preprocess_func(ctx: StageContext) -> List[Path]:
+def registration_output_paths(ctx: StageContext) -> List[Path]:
+    """Return the subject-level registration artifacts in stable order."""
+    reg_dir = Path(ctx.outputs["preproc_dir"]) / ctx.subject / "reg_output"
+    return [
+        reg_dir / "register.dof6.dat",
+        reg_dir / "init.register.dof6.dat",
+        reg_dir / "register.dof6.dat.mincost",
+        reg_dir / "register.dof6.dat.param",
+        reg_dir / "register.downsampledfunc.dof6.dat",
+        reg_dir / "init.register.downsampledfunc.dof6.dat",
+        reg_dir / "register.downsampledfunc.dof6.dat.mincost",
+        reg_dir / "register.downsampledfunc.dof6.dat.param",
+    ]
+
+
+def native_registration_output_paths(ctx: StageContext) -> List[Path]:
+    """Return registration outputs driven by the native one-volume image."""
+    return registration_output_paths(ctx)[:4]
+
+
+def downsampled_registration_output_paths(
+    ctx: StageContext,
+) -> List[Path]:
+    """Return registration outputs driven by the downsampled 4D image."""
+    return registration_output_paths(ctx)[4:]
+
+
+def preprocess_run_output_paths(ctx: StageContext, run: str) -> List[Path]:
+    """Return task-owned preprocessing outputs for one acquired run."""
+    run_dir = (
+        Path(ctx.outputs["preproc_dir"])
+        / ctx.subject
+        / ctx.session
+        / f"run-{run}"
+    )
+    return [
+        run_dir / "f_skip_stc_mc.nii.gz.par",
+        run_dir / "f_skip_stc_mc.nii.gz_mean_reg.nii.gz",
+        run_dir / "f_skip_stc_mc_fm_warp.nii.gz",
+        run_dir / "f_skip_stc_mc_fm.nii.gz",
+        run_dir / "f_skip_stc_mc_fm_1vol.nii.gz",
+        run_dir / "f_downsampled.nii.gz",
+    ]
+
+
+def preprocess_run_epi_output_paths(
+    ctx: StageContext, run: str
+) -> List[Path]:
+    """Return the durable outputs needed after slicetimer/MCFLIRT/epi_reg."""
+    run_dir = (
+        Path(ctx.outputs["preproc_dir"])
+        / ctx.subject
+        / ctx.session
+        / f"run-{run}"
+    )
+    complete = preprocess_run_output_paths(ctx, run)
+    return [
+        run_dir / "slice_timing_fraction.txt",
+        run_dir / "f_skip_stc_mc.nii.gz",
+        complete[0],
+        complete[1],
+        complete[2],
+        complete[4],
+    ]
+
+
+def preprocess_run_applywarp_output_paths(
+    ctx: StageContext, run: str
+) -> List[Path]:
+    """Return the complete 4D applywarp output for one run."""
+    return [preprocess_run_output_paths(ctx, run)[3]]
+
+
+def preprocess_run_downsample_output_paths(
+    ctx: StageContext, run: str
+) -> List[Path]:
+    """Return the final downsampled 4D output for one run."""
+    return [preprocess_run_output_paths(ctx, run)[5]]
+
+
+def _preprocess_runner_for_run(ctx: StageContext, run: str) -> CommandRunner:
+    if not isinstance(ctx.runner, CommandRunner):
+        return ctx.runner
+    log_path = (
+        Path(ctx.outputs["logs_dir"])
+        / "preprocess_func"
+        / ctx.subject
+        / ctx.session
+        / f"run-{run}.commands.jsonl"
+    )
+    if hasattr(ctx.runner, "child"):
+        return ctx.runner.child(log_path)
+    return CommandRunner(log_path, env=ctx.runner.env)
+
+
+def validate_image_output(path: Path) -> Dict[str, object]:
+    try:
+        # A persistent opener lets sequential volume reads advance through a
+        # .nii.gz stream instead of reopening and decompressing it per volume.
+        image = nib.load(str(path), keep_file_open=True)
+    except Exception as error:
+        raise ValueError(f"cannot load image output {path}: {error}") from error
+    shape = tuple(int(value) for value in image.shape)
+    if not shape or any(value <= 0 for value in shape):
+        raise ValueError(f"image output has invalid shape {shape}: {path}")
+    affine = np.asarray(image.affine)
+    if affine.shape != (4, 4) or not np.isfinite(affine).all():
+        raise ValueError(f"image output has an invalid affine: {path}")
+
+    data = image.dataobj
+    if len(shape) >= 4:
+        for volume in range(shape[-1]):
+            if not np.isfinite(np.asanyarray(data[..., volume])).all():
+                raise ValueError(f"image output contains non-finite values: {path}")
+    elif not np.isfinite(np.asanyarray(data)).all():
+        raise ValueError(f"image output contains non-finite values: {path}")
+    return {
+        "path": str(path),
+        "shape": list(shape),
+        "dtype": str(image.get_data_dtype()),
+        "affine": affine.tolist(),
+        "finite": True,
+    }
+
+
+def validate_preprocess_run_outputs(
+    ctx: StageContext,
+    run: str,
+    bold: Optional[Path] = None,
+) -> Dict[str, object]:
+    """Semantically validate the complete output set for one run."""
+    if bold is None:
+        selected = dict(
+            zip(ctx.config.data["selection"]["runs"], _selected_bold(ctx))
+        )
+        if run not in selected:
+            raise ValueError(f"run-{run} is not selected for {ctx.session}")
+        bold = selected[run]
+    bold = Path(bold)
+    outputs = preprocess_run_output_paths(ctx, run)
+    _require(outputs, f"run-{run} preprocess_func")
+    sidecar = _sidecar(bold)
+    with sidecar.open("r", encoding="utf-8") as handle:
+        metadata = json.load(handle)
+    timing = metadata.get("SliceTiming")
+    if not isinstance(timing, list) or not timing:
+        raise ValueError(f"SliceTiming is absent from {sidecar}")
+
+    bold_info = validate_image_output(bold)
+    bold_shape = tuple(bold_info["shape"])
+    if len(bold_shape) != 4:
+        raise ValueError(f"BOLD input must be four-dimensional: {bold}")
+    motion = outputs[0]
+    if motion.stat().st_size <= 0:
+        raise ValueError(f"motion parameter output is empty: {motion}")
+
+    images = [validate_image_output(path) for path in outputs[1:]]
+    warped_shape = tuple(images[2]["shape"])
+    downsampled_shape = tuple(images[4]["shape"])
+    for label, shape in (
+        ("warped", warped_shape),
+        ("downsampled", downsampled_shape),
+    ):
+        if len(shape) != 4 or shape[-1] != bold_shape[-1]:
+            raise ValueError(
+                f"run-{run} {label} volume count {shape} "
+                f"does not match BOLD {bold_shape}"
+            )
+    one_volume_shape = tuple(images[3]["shape"])
+    if len(one_volume_shape) == 4 and one_volume_shape[-1] != 1:
+        raise ValueError(
+            f"run-{run} one-volume output has invalid shape {one_volume_shape}"
+        )
+    if len(one_volume_shape) not in (3, 4):
+        raise ValueError(
+            f"run-{run} one-volume output has invalid shape {one_volume_shape}"
+        )
+
+    timing_path = outputs[-1].parent / "slice_timing_fraction.txt"
+    values = [
+        float(line)
+        for line in timing_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    if len(values) != len(timing) or not np.isfinite(values).all():
+        raise ValueError(f"run-{run} slice timing output is invalid: {timing_path}")
+    return {
+        "valid": True,
+        "run": run,
+        "bold": bold_info,
+        "sidecar": str(sidecar),
+        "slice_timing_entries": len(values),
+        "outputs": images,
+        "motion_parameters": str(motion),
+    }
+
+
+PREPROCESS_RUN_PHASES = frozenset(
+    {"complete", "epi_ready", "applywarp", "downsample"}
+)
+
+
+def validate_preprocess_run_phase_outputs(
+    ctx: StageContext,
+    run: str,
+    bold: Path,
+    phase: str,
+) -> Dict[str, object]:
+    """Semantically validate one durable preprocessing phase."""
+    if phase not in PREPROCESS_RUN_PHASES:
+        raise ValueError(f"unsupported preprocessing phase: {phase}")
+    if phase == "complete":
+        return validate_preprocess_run_outputs(ctx, run, bold)
+
+    bold = Path(bold)
+    if phase == "epi_ready":
+        outputs = preprocess_run_epi_output_paths(ctx, run)
+    elif phase == "applywarp":
+        outputs = preprocess_run_applywarp_output_paths(ctx, run)
+    else:
+        outputs = preprocess_run_downsample_output_paths(ctx, run)
+    _require(outputs, f"run-{run} {phase}")
+
+    bold_info = validate_image_output(bold)
+    bold_shape = tuple(bold_info["shape"])
+    if len(bold_shape) != 4:
+        raise ValueError(f"BOLD input must be four-dimensional: {bold}")
+
+    if phase == "epi_ready":
+        timing_path, mc, motion, mean, warp, one_volume = outputs
+        sidecar = _sidecar(bold)
+        with sidecar.open("r", encoding="utf-8") as handle:
+            metadata = json.load(handle)
+        timings = metadata.get("SliceTiming")
+        if not isinstance(timings, list) or not timings:
+            raise ValueError(f"SliceTiming is absent from {sidecar}")
+        timing_values = [
+            float(line)
+            for line in timing_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        if (
+            len(timing_values) != len(timings)
+            or not np.isfinite(timing_values).all()
+        ):
+            raise ValueError(
+                f"run-{run} slice timing output is invalid: {timing_path}"
+            )
+        try:
+            motion_values = np.loadtxt(motion, ndmin=2)
+        except Exception as error:
+            raise ValueError(
+                f"cannot load motion parameters: {motion}"
+            ) from error
+        if (
+            motion_values.shape[0] != bold_shape[-1]
+            or motion_values.shape[1] < 6
+            or not np.isfinite(motion_values).all()
+        ):
+            raise ValueError(
+                f"run-{run} motion parameters do not match BOLD: {motion}"
+            )
+        images = {
+            "motion_corrected": validate_image_output(mc),
+            "mean": validate_image_output(mean),
+            "warp": validate_image_output(warp),
+            "one_volume": validate_image_output(one_volume),
+        }
+        mc_shape = tuple(images["motion_corrected"]["shape"])
+        if len(mc_shape) != 4 or mc_shape[-1] != bold_shape[-1]:
+            raise ValueError(
+                f"run-{run} motion-corrected data do not match BOLD"
+            )
+        for label in ("mean", "one_volume"):
+            shape = tuple(images[label]["shape"])
+            if len(shape) not in (3, 4) or (
+                len(shape) == 4 and shape[-1] != 1
+            ):
+                raise ValueError(
+                    f"run-{run} {label} output has invalid shape {shape}"
+                )
+        return {
+            "valid": True,
+            "phase": phase,
+            "run": run,
+            "bold": bold_info,
+            "outputs": images,
+            "motion_parameters": str(motion),
+            "slice_timing_entries": len(timing_values),
+        }
+
+    image = validate_image_output(outputs[0])
+    shape = tuple(image["shape"])
+    if len(shape) != 4 or shape[-1] != bold_shape[-1]:
+        raise ValueError(
+            f"run-{run} {phase} volume count {shape} does not match "
+            f"BOLD {bold_shape}"
+        )
+    return {
+        "valid": True,
+        "phase": phase,
+        "run": run,
+        "bold": bold_info,
+        "outputs": [image],
+    }
+
+
+def preprocess_run(
+    ctx: StageContext,
+    run: str,
+    bold: Optional[Path] = None,
+    *,
+    runner: Optional[CommandRunner] = None,
+    validate_outputs: bool = False,
+    phase: str = "complete",
+) -> Dict[str, object]:
+    """Preprocess one functional run without creating shared registration."""
+    started = time.monotonic()
+    if bold is None:
+        selected = dict(
+            zip(ctx.config.data["selection"]["runs"], _selected_bold(ctx))
+        )
+        if run not in selected:
+            raise ValueError(f"run-{run} is not selected for {ctx.session}")
+        bold = selected[run]
+    bold = Path(bold)
+    command_runner = runner or _preprocess_runner_for_run(ctx, run)
+
     anat_dir = _anatomy_preproc_dir(ctx)
     fieldmap_dir = _session_fieldmap_dir(ctx)
     t1 = _processing_t1(ctx)
@@ -569,275 +941,352 @@ def preprocess_func(ctx: StageContext) -> List[Path]:
     fmap_brain = fieldmap_dir / "fmap_mag_brain.nii.gz"
     fmap_rads = fieldmap_dir / "fmap_rads.nii.gz"
     magnitude = ctx.resolver.one(
-        subject=ctx.subject, session=ctx.session, datatype="fmap", suffix="magnitude1"
+        subject=ctx.subject,
+        session=ctx.session,
+        datatype="fmap",
+        suffix="magnitude1",
     )
-    _require([anatomical_brain, wmseg, fmap_brain, fmap_rads], "preprocess_func inputs")
+    _require(
+        [anatomical_brain, wmseg, fmap_brain, fmap_rads],
+        "preprocess_func inputs",
+    )
 
-    preproc_root = Path(ctx.outputs["preproc_dir"]) / ctx.subject / ctx.session
-    reg_dir = Path(ctx.outputs["preproc_dir"]) / ctx.subject / "reg_output"
-    reg_dir.mkdir(parents=True, exist_ok=True)
-    register = reg_dir / "register.dof6.dat"
-    init_register = reg_dir / "init.register.dof6.dat"
-    register_downsampled = reg_dir / "register.downsampledfunc.dof6.dat"
-    init_register_downsampled = reg_dir / "init.register.downsampledfunc.dof6.dat"
-    register_mincost = reg_dir / "register.dof6.dat.mincost"
-    register_param = reg_dir / "register.dof6.dat.param"
-    register_downsampled_mincost = reg_dir / "register.downsampledfunc.dof6.dat.mincost"
-    register_downsampled_param = reg_dir / "register.downsampledfunc.dof6.dat.param"
-    registration_outputs = [
-        register,
-        init_register,
-        register_mincost,
-        register_param,
-        register_downsampled,
-        init_register_downsampled,
-        register_downsampled_mincost,
-        register_downsampled_param,
-    ]
+    run_dir = (
+        Path(ctx.outputs["preproc_dir"])
+        / ctx.subject
+        / ctx.session
+        / f"run-{run}"
+    )
+    run_dir.mkdir(parents=True, exist_ok=True)
+    downsampled = run_dir / "f_downsampled.nii.gz"
+    sidecar = _sidecar(bold)
+    with sidecar.open("r", encoding="utf-8") as handle:
+        metadata = json.load(handle)
+    tr = float(metadata["RepetitionTime"])
+    timings = metadata.get("SliceTiming")
+    if not timings:
+        raise ValueError(f"SliceTiming is absent from {sidecar}")
+    timing_path = run_dir / "slice_timing_fraction.txt"
+    slice_timing = ctx.config.data["preprocessing"]["slice_timing"]
+    if slice_timing["mode"] == "from_bids":
+        timing_path.write_text(
+            "\n".join(f"{float(value) / tr:.18e}" for value in timings) + "\n",
+            encoding="utf-8",
+        )
+    else:
+        source = Path(slice_timing["path"]).expanduser().resolve()
+        try:
+            fractions = [
+                float(line.strip())
+                for line in source.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+        except ValueError as error:
+            raise ValueError(
+                f"fixed slice timing contains a non-numeric value: {source}"
+            ) from error
+        if len(fractions) != len(timings):
+            raise ValueError(
+                f"fixed slice timing has {len(fractions)} entries but "
+                f"BIDS metadata has {len(timings)} slices: {source}"
+            )
+        if not np.isfinite(fractions).all() or any(
+            value < 0 or value >= 1 for value in fractions
+        ):
+            raise ValueError(
+                f"fixed slice timing fractions must be finite in [0, 1): {source}"
+            )
+        if source != timing_path.resolve():
+            shutil.copyfile(source, timing_path)
+
+    stc = run_dir / "f_skip_stc.nii.gz"
+    mc = run_dir / "f_skip_stc_mc.nii.gz"
+    mean = run_dir / "f_skip_stc_mc.nii.gz_mean_reg.nii.gz"
+    warped = run_dir / "f_skip_stc_mc_fm.nii.gz"
+    warp = run_dir / "f_skip_stc_mc_fm_warp.nii.gz"
+    one_volume = run_dir / "f_skip_stc_mc_fm_1vol.nii.gz"
+    run_outputs = preprocess_run_output_paths(ctx, run)
+    phase_outputs = {
+        "complete": run_outputs,
+        "epi_ready": preprocess_run_epi_output_paths(ctx, run),
+        "applywarp": preprocess_run_applywarp_output_paths(ctx, run),
+        "downsample": preprocess_run_downsample_output_paths(ctx, run),
+    }.get(phase)
+    if phase_outputs is None:
+        raise ValueError(f"unsupported preprocessing phase: {phase}")
+    recovered = (
+        all(path.exists() for path in phase_outputs) and not ctx.overwrite
+    )
+    validation = None
+    if recovered:
+        try:
+            validation = validate_preprocess_run_phase_outputs(
+                ctx, run, bold, phase
+            )
+        except Exception:
+            recovered = False
+            validation = None
+    if not recovered and phase in {"complete", "epi_ready"}:
+        command_runner.run(
+            [
+                "slicetimer",
+                "-i",
+                str(bold),
+                "-o",
+                str(stc),
+                "-r",
+                str(tr),
+                f"--tcustom={timing_path}",
+            ]
+        )
+        command_runner.run(
+            [
+                "mcflirt",
+                "-in",
+                str(stc),
+                "-out",
+                str(mc),
+                "-cost",
+                "normmi",
+                "-meanvol",
+                "-plots",
+            ]
+        )
+        echo_spacing = float(metadata["EffectiveEchoSpacing"])
+        phase_encoding = metadata.get("PhaseEncodingDirection")
+        if phase_encoding == "j-":
+            pedir = "-y"
+        elif phase_encoding == "j":
+            pedir = "y"
+        else:
+            pedir = None
+        if pedir is None:
+            raise ValueError(
+                "unsupported phase encoding direction for epi_reg: "
+                f"{phase_encoding}"
+            )
+        epi_prefix = run_dir / "f_skip_stc_mc_fm"
+        command_runner.run(
+            [
+                "epi_reg",
+                f"--echospacing={echo_spacing}",
+                f"--wmseg={wmseg}",
+                f"--fmap={fmap_rads}",
+                f"--fmapmag={magnitude}",
+                f"--fmapmagbrain={fmap_brain}",
+                f"--pedir={pedir}",
+                f"--epi={mean}",
+                f"--t1={t1}",
+                f"--t1brain={anatomical_brain}",
+                f"--out={epi_prefix}",
+            ]
+        )
+        _require([warp, one_volume], f"run-{run} epi_reg")
+
+    if not recovered and phase in {"complete", "applywarp"}:
+        _require([mc, warp], f"run-{run} applywarp inputs")
+        command_runner.run(
+            [
+                "applywarp",
+                "-i",
+                str(mc),
+                "-r",
+                str(t1),
+                "-w",
+                str(warp),
+                "--interp=spline",
+                "-o",
+                str(warped),
+            ]
+        )
+
+    if not recovered and phase in {"complete", "downsample"}:
+        _require([warped], f"run-{run} downsample input")
+        voxel_size = [
+            str(item)
+            for item in ctx.config.data["preprocessing"]["output_voxel_size"]
+        ]
+        command_runner.run(
+            [
+                "mri_convert",
+                "--voxsize",
+                *voxel_size,
+                str(warped),
+                str(downsampled),
+            ]
+        )
+
+    _require(phase_outputs, f"run-{run} preprocess_func {phase}")
+    if validate_outputs and validation is None:
+        validation = validate_preprocess_run_phase_outputs(
+            ctx, run, bold, phase
+        )
+    elif not validate_outputs:
+        validation = None
+    command_log = getattr(command_runner, "log_path", None)
+    return {
+        "run": run,
+        "phase": phase,
+        "outputs": phase_outputs,
+        "recovered_existing_output": recovered,
+        "duration_seconds": time.monotonic() - started,
+        "command_log": str(command_log) if command_log is not None else None,
+        "validation": validation,
+    }
+
+
+def prepare_shared_registration(
+    ctx: StageContext,
+    *,
+    runner: Optional[CommandRunner] = None,
+    phase: str = "complete",
+) -> List[Path]:
+    """Create the subject registration from the designated ses-01/run-01."""
+    if ctx.session != PROTOCOL_REGISTRATION_SESSION:
+        raise ValueError(
+            "shared registration must be prepared from ses-01/run-01, not "
+            f"{ctx.session}/{PROTOCOL_REGISTRATION_RUN}"
+        )
+    if phase not in {"complete", "native", "downsampled"}:
+        raise ValueError(f"unsupported shared registration phase: {phase}")
+    run = PROTOCOL_REGISTRATION_RUN
+    run_outputs = preprocess_run_output_paths(ctx, run)
+    one_volume = run_outputs[-2]
+    downsampled = run_outputs[-1]
+    outputs = registration_output_paths(ctx)
+    if phase == "complete":
+        selected_outputs = outputs
+    elif phase == "native":
+        selected_outputs = native_registration_output_paths(ctx)
+    else:
+        selected_outputs = downsampled_registration_output_paths(ctx)
+    required_inputs = []
+    if phase in {"complete", "native"}:
+        required_inputs.append(one_volume)
+    if phase in {"complete", "downsampled"}:
+        required_inputs.append(downsampled)
+    _require(required_inputs, f"ses-01/run-01 {phase} registration inputs")
+    outputs[0].parent.mkdir(parents=True, exist_ok=True)
+    register, init_register = outputs[:2]
+    register_downsampled = outputs[4]
+    init_register_downsampled = outputs[5]
+    command_runner = runner or _preprocess_runner_for_run(ctx, run)
+    recon_name = ctx.config.data["freesurfer"]["subject_mapping"][ctx.subject]
+    if phase in {"complete", "native"} and (
+        not register.exists() or not init_register.exists() or ctx.overwrite
+    ):
+        command_runner.run(
+            [
+                "bbregister",
+                "--s",
+                recon_name,
+                "--init-fsl",
+                "--6",
+                "--bold",
+                "--mov",
+                str(one_volume),
+                "--reg",
+                str(register),
+                "--init-reg-out",
+                str(init_register),
+                "--frame",
+                "0",
+            ]
+        )
+    if phase in {"complete", "downsampled"} and (
+        not register_downsampled.exists()
+        or not init_register_downsampled.exists()
+        or ctx.overwrite
+    ):
+        command_runner.run(
+            [
+                "bbregister",
+                "--s",
+                recon_name,
+                "--init-fsl",
+                "--6",
+                "--bold",
+                "--mov",
+                str(downsampled),
+                "--reg",
+                str(register_downsampled),
+                "--init-reg-out",
+                str(init_register_downsampled),
+                "--frame",
+                "0",
+            ]
+        )
+    return _require(selected_outputs, f"ses-01/run-01 {phase} registration")
+
+
+def preprocess_func(ctx: StageContext) -> List[Path]:
+    """Backward-compatible single-session preprocessing wrapper."""
+    anat_dir = _anatomy_preproc_dir(ctx)
+    fieldmap_dir = _session_fieldmap_dir(ctx)
+    anatomical_brain = anat_dir / "T1_brain.nii.gz"
+    wmseg = anat_dir / "T1_wmseg.nii.gz"
+    fmap_brain = fieldmap_dir / "fmap_mag_brain.nii.gz"
+    fmap_rads = fieldmap_dir / "fmap_rads.nii.gz"
+    _require(
+        [anatomical_brain, wmseg, fmap_brain, fmap_rads],
+        "preprocess_func inputs",
+    )
+
+    registration_outputs = registration_output_paths(ctx)
     selected_runs = ctx.config.data["selection"]["runs"]
     registration_driver_selected = (
         ctx.session == PROTOCOL_REGISTRATION_SESSION
         and PROTOCOL_REGISTRATION_RUN in selected_runs
     )
-    if not registration_driver_selected:
-        _require(
-            registration_outputs,
-            "subject-level registration generated by ses-01/run-01",
-        )
-    recon_name = ctx.config.data["freesurfer"]["subject_mapping"][ctx.subject]
-    voxel_size = [
-        str(item) for item in ctx.config.data["preprocessing"]["output_voxel_size"]
-    ]
+
     max_parallel_runs = int(
         ctx.config.data["preprocessing"]["max_parallel_runs"]
     )
     selected_bold = _selected_bold(ctx)
-
-    def runner_for(run: str):
-        if max_parallel_runs == 1 or not isinstance(ctx.runner, CommandRunner):
-            return ctx.runner
-        log_path = (
-            Path(ctx.outputs["logs_dir"])
-            / "preprocess_func"
-            / ctx.subject
-            / ctx.session
-            / f"run-{run}.commands.jsonl"
-        )
-        return CommandRunner(log_path, env=ctx.runner.env)
-
-    def process_run(run: str, bold: Path) -> Dict[str, object]:
-        started = time.monotonic()
-        runner = runner_for(run)
-        run_dir = preproc_root / f"run-{run}"
-        run_dir.mkdir(parents=True, exist_ok=True)
-        downsampled = run_dir / "f_downsampled.nii.gz"
-        with _sidecar(bold).open("r", encoding="utf-8") as handle:
-            metadata = json.load(handle)
-        tr = float(metadata["RepetitionTime"])
-        timings = metadata.get("SliceTiming")
-        if not timings:
-            raise ValueError(f"SliceTiming is absent from {_sidecar(bold)}")
-        timing_path = run_dir / "slice_timing_fraction.txt"
-        slice_timing = ctx.config.data["preprocessing"]["slice_timing"]
-        if slice_timing["mode"] == "from_bids":
-            timing_path.write_text(
-                "\n".join(f"{float(value) / tr:.18e}" for value in timings) + "\n",
-                encoding="utf-8",
-            )
-        else:
-            source = Path(slice_timing["path"]).expanduser().resolve()
-            try:
-                fractions = [
-                    float(line.strip())
-                    for line in source.read_text(encoding="utf-8").splitlines()
-                    if line.strip()
-                ]
-            except ValueError as error:
-                raise ValueError(
-                    f"fixed slice timing contains a non-numeric value: {source}"
-                ) from error
-            if len(fractions) != len(timings):
-                raise ValueError(
-                    f"fixed slice timing has {len(fractions)} entries but "
-                    f"BIDS metadata has {len(timings)} slices: {source}"
-                )
-            if not np.isfinite(fractions).all() or any(
-                value < 0 or value >= 1 for value in fractions
-            ):
-                raise ValueError(
-                    f"fixed slice timing fractions must be finite in [0, 1): {source}"
-                )
-            if source != timing_path.resolve():
-                shutil.copyfile(source, timing_path)
-        stc = run_dir / "f_skip_stc.nii.gz"
-        mc = run_dir / "f_skip_stc_mc.nii.gz"
-        mean = run_dir / "f_skip_stc_mc.nii.gz_mean_reg.nii.gz"
-        warped = run_dir / "f_skip_stc_mc_fm.nii.gz"
-        warp = run_dir / "f_skip_stc_mc_fm_warp.nii.gz"
-        one_volume = run_dir / "f_skip_stc_mc_fm_1vol.nii.gz"
-        run_outputs = [
-            run_dir / "f_skip_stc_mc.nii.gz.par",
-            mean,
-            warp,
-            warped,
-            one_volume,
-            downsampled,
-        ]
-        recovered = all(path.exists() for path in run_outputs) and not ctx.overwrite
-        if not recovered:
-            runner.run(
-                [
-                    "slicetimer",
-                    "-i",
-                    str(bold),
-                    "-o",
-                    str(stc),
-                    "-r",
-                    str(tr),
-                    f"--tcustom={timing_path}",
-                ]
-            )
-            runner.run(
-                [
-                    "mcflirt",
-                    "-in",
-                    str(stc),
-                    "-out",
-                    str(mc),
-                    "-cost",
-                    "normmi",
-                    "-meanvol",
-                    "-plots",
-                ]
-            )
-            echo_spacing = float(metadata["EffectiveEchoSpacing"])
-            phase = metadata.get("PhaseEncodingDirection")
-            pedir = "-y" if phase == "j-" else "y" if phase == "j" else None
-            if pedir is None:
-                raise ValueError(
-                    f"unsupported phase encoding direction for epi_reg: {phase}"
-                )
-            epi_prefix = run_dir / "f_skip_stc_mc_fm"
-            runner.run(
-                [
-                    "epi_reg",
-                    f"--echospacing={echo_spacing}",
-                    f"--wmseg={wmseg}",
-                    f"--fmap={fmap_rads}",
-                    f"--fmapmag={magnitude}",
-                    f"--fmapmagbrain={fmap_brain}",
-                    f"--pedir={pedir}",
-                    f"--epi={mean}",
-                    f"--t1={t1}",
-                    f"--t1brain={anatomical_brain}",
-                    f"--out={epi_prefix}",
-                ]
-            )
-            _require([warp, one_volume], f"run-{run} epi_reg")
-            runner.run(
-                [
-                    "applywarp",
-                    "-i",
-                    str(mc),
-                    "-r",
-                    str(t1),
-                    "-w",
-                    str(warp),
-                    "--interp=spline",
-                    "-o",
-                    str(warped),
-                ]
-            )
-            runner.run(
-                [
-                    "mri_convert",
-                    "--voxsize",
-                    *voxel_size,
-                    str(warped),
-                    str(downsampled),
-                ]
-            )
-
-        registration_driver = (
-            ctx.session == PROTOCOL_REGISTRATION_SESSION
-            and run == PROTOCOL_REGISTRATION_RUN
-        )
-        if registration_driver and (
-            not register.exists() or not init_register.exists() or ctx.overwrite
-        ):
-            runner.run(
-                [
-                    "bbregister",
-                    "--s",
-                    recon_name,
-                    "--init-fsl",
-                    "--6",
-                    "--bold",
-                    "--mov",
-                    str(one_volume),
-                    "--reg",
-                    str(register),
-                    "--init-reg-out",
-                    str(init_register),
-                    "--frame",
-                    "0",
-                ]
-            )
-        if registration_driver and (
-            not register_downsampled.exists()
-            or not init_register_downsampled.exists()
-            or ctx.overwrite
-        ):
-            runner.run(
-                [
-                    "bbregister",
-                    "--s",
-                    recon_name,
-                    "--init-fsl",
-                    "--6",
-                    "--bold",
-                    "--mov",
-                    str(downsampled),
-                    "--reg",
-                    str(register_downsampled),
-                    "--init-reg-out",
-                    str(init_register_downsampled),
-                    "--frame",
-                    "0",
-                ]
-            )
-        _require(run_outputs, f"run-{run} preprocess_func")
-        if registration_driver:
-            _require(registration_outputs, "ses-01/run-01 registration")
-        command_log = getattr(runner, "log_path", None)
-        return {
-            "run": run,
-            "outputs": run_outputs,
-            "recovered_existing_output": recovered,
-            "duration_seconds": time.monotonic() - started,
-            "command_log": str(command_log) if command_log is not None else None,
-        }
-
     run_inputs = list(zip(selected_runs, selected_bold))
     worker_count = min(max_parallel_runs, len(run_inputs))
     results_by_run: Dict[str, Dict[str, object]] = {}
     failures: Dict[str, str] = {}
+
     if worker_count == 1:
         for run, bold in run_inputs:
-            results_by_run[run] = process_run(run, bold)
+            runner = _preprocess_runner_for_run(ctx, run)
+            results_by_run[run] = preprocess_run(
+                ctx, run, bold, runner=runner
+            )
+            if (
+                ctx.session == PROTOCOL_REGISTRATION_SESSION
+                and run == PROTOCOL_REGISTRATION_RUN
+            ):
+                prepare_shared_registration(ctx, runner=runner)
     else:
+        runners = {
+            run: _preprocess_runner_for_run(ctx, run)
+            for run, _ in run_inputs
+        }
         with ThreadPoolExecutor(
             max_workers=worker_count,
             thread_name_prefix="fmri-preprocess",
         ) as executor:
             futures = {
-                executor.submit(process_run, run, bold): run
+                executor.submit(
+                    preprocess_run,
+                    ctx,
+                    run,
+                    bold,
+                    runner=runners[run],
+                ): run
                 for run, bold in run_inputs
             }
             for future in as_completed(futures):
                 run = futures[future]
                 try:
                     results_by_run[run] = future.result()
+                    if (
+                        ctx.session == PROTOCOL_REGISTRATION_SESSION
+                        and run == PROTOCOL_REGISTRATION_RUN
+                    ):
+                        prepare_shared_registration(ctx, runner=runners[run])
                 except Exception as error:
                     failures[run] = f"{type(error).__name__}: {error}"
 
@@ -851,7 +1300,11 @@ def preprocess_func(ctx: StageContext) -> List[Path]:
         "session": ctx.session,
         "configured_max_parallel_runs": max_parallel_runs,
         "worker_count": worker_count,
-        "registration_reused": not registration_driver_selected,
+        "registration_reused": (
+            not registration_driver_selected
+            and all(path.is_file() for path in registration_outputs)
+        ),
+        "registration_required_for_surface": True,
         "registration_outputs": [str(path) for path in registration_outputs],
         "runs": [
             {
@@ -869,15 +1322,20 @@ def preprocess_func(ctx: StageContext) -> List[Path]:
         )
         raise RuntimeError(f"parallel functional preprocessing failed: {details}")
     if not report["valid"]:
-        raise RuntimeError("functional preprocessing did not return every selected run")
+        raise RuntimeError(
+            "functional preprocessing did not return every selected run"
+        )
 
     outputs = [
         path
         for run in selected_runs
         for path in results_by_run[run]["outputs"]
     ]
+    required_registration = (
+        registration_outputs if registration_driver_selected else []
+    )
     return _require(
-        [*outputs, *registration_outputs, report_path],
+        [*outputs, *required_registration, report_path],
         "preprocess_func",
     )
 

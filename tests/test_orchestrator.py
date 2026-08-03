@@ -7,9 +7,13 @@ import nibabel as nib
 import numpy as np
 import pytest
 
+from glm_beta.glmsingle_cross_session_runner import (
+    CrossSessionOutputLockError,
+)
 from fmri_pipeline.cli import (
     _config_with_auto_runs,
     _parse_glm_session_labels,
+    _run_glm_cross_session,
     _run_glm_sessions,
     _validate_auto_runs_request,
     build_parser,
@@ -124,6 +128,21 @@ def test_cli_defaults_stop_before_glm():
     )
     assert multi_args.handler is _run_glm_sessions
     assert multi_args.force == "qc_report"
+    cross_args = parser.parse_args(
+        [
+            "run-glm-cross-session",
+            "--batch",
+            "batch.yaml",
+            "--subject",
+            "sub-03",
+            "--sessions",
+            "01,02",
+            "--global-design",
+            "global_design.npy",
+        ]
+    )
+    assert cross_args.handler is _run_glm_cross_session
+    assert cross_args.profile == "generic"
 
 
 def test_resume_help_explains_inclusive_reusable_start_stage(capsys):
@@ -240,12 +259,13 @@ def test_run_glm_sessions_orders_sessions_and_accumulates_offsets(
     )
 
     assert result == 0
-    assert [config.data["selection"]["sessions"][0] for config in captured] == [
-        "ses-01",
-        "ses-02",
-    ]
+    captured_by_session = {
+        config.data["selection"]["sessions"][0]: config for config in captured
+    }
+    assert set(captured_by_session) == {"ses-01", "ses-02"}
     assert [
-        config.data["beta_extraction"]["start_stim_idx"] for config in captured
+        captured_by_session[session].data["beta_extraction"]["start_stim_idx"]
+        for session in ("ses-01", "ses-02")
     ] == [0, 4]
     report = json.loads((tmp_path / "batch_glm_sessions.json").read_text())
     assert report["target_stage"] == "qc_report"
@@ -290,8 +310,12 @@ def test_run_glm_sessions_orders_sessions_and_accumulates_offsets(
         )
     )
     assert result == 2
+    captured_by_session = {
+        config.data["selection"]["sessions"][0]: config for config in captured
+    }
     assert [
-        config.data["beta_extraction"]["start_stim_idx"] for config in captured
+        captured_by_session[session].data["beta_extraction"]["start_stim_idx"]
+        for session in ("ses-01", "ses-02")
     ] == [0, 4]
     report = json.loads((tmp_path / "batch_glm_sessions.json").read_text())
     assert [item["status"] for item in report["results"]] == ["failed", "completed"]
@@ -319,6 +343,244 @@ def test_run_glm_sessions_orders_sessions_and_accumulates_offsets(
             )
         )
     assert captured == []
+
+
+def _cross_session_batch_fixture(tmp_path: Path):
+    subjects_dir = tmp_path / "subjects"
+    mask_root = subjects_dir / "fsaverage5" / "label"
+    mask_root.mkdir(parents=True)
+    for hemisphere, values in (
+        ("lh", [1, 1, 0, 0]),
+        ("rh", [0, 0, 1, 1]),
+    ):
+        nib.save(
+            nib.MGHImage(
+                np.asarray(values, dtype=np.float32).reshape(4, 1, 1),
+                np.eye(4),
+            ),
+            mask_root / f"{hemisphere}.nsdgeneral.mgz",
+        )
+
+    session_items = []
+    for session_index in (1, 2):
+        session = f"ses-{session_index:02d}"
+        root = tmp_path / session
+        data = minimal_config(root)
+        data["selection"]["sessions"] = [session]
+        data["glm"]["mode"] = "surface_first"
+        data["freesurfer"]["subjects_dir"] = str(subjects_dir)
+        data["surface"]["mask"] = str(
+            mask_root / "{hemi}.nsdgeneral.mgz"
+        )
+        config = PipelineConfig.from_dict(data)
+        config_path = root / "pipeline.yaml"
+        config.save(config_path)
+        functional_root = (
+            Path(config.data["outputs"]["surface_dir"])
+            / "functional"
+            / "sub-01"
+            / session
+            / "run-01"
+        )
+        functional_root.mkdir(parents=True)
+        for hemisphere_index, hemisphere in enumerate(("lh", "rh")):
+            values = np.full(
+                (4, 1, 1, 5),
+                session_index + hemisphere_index,
+                dtype=np.float32,
+            )
+            nib.save(
+                nib.Nifti1Image(values, np.eye(4)),
+                functional_root / f"{hemisphere}.func.fs5.nii.gz",
+            )
+        session_items.append(
+            {
+                "session": session,
+                "acquisition_time": f"2025010{session_index}120000000000",
+                "config": str(config_path),
+                "has_t1": session_index == 1,
+                "anatomy_source_session": "ses-01",
+                "runs": ["01"],
+            }
+        )
+
+    batch = tmp_path / "batch.yaml"
+    batch.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "subject": "sub-01",
+                "workdir": str(tmp_path),
+                "anatomy_session": "ses-01",
+                "review": {
+                    "session_order": "confirmed",
+                    "confirmed_by": "reviewer",
+                },
+                "sessions": session_items,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    design = np.zeros((2, 5, 2), dtype=np.uint8)
+    design[:, 1, 0] = 1
+    design[:, 3, 1] = 1
+    condition_ids = np.asarray(["condition-a", "condition-b"], dtype=object)
+    run_metadata = []
+    trial_metadata = []
+    for run_index in range(2):
+        session_index = run_index + 1
+        run_metadata.append(
+            {
+                "design_run_index_zero_based": run_index,
+                "session_index": session_index,
+                "acquired_session": f"session-{session_index:02d}",
+                "acquired_run_in_session": 1,
+                "n_volumes": 5,
+                "n_image_onsets": 2,
+            }
+        )
+        for trial_index, (onset, condition) in enumerate(
+            ((1, 0), (3, 1)), start=1
+        ):
+            trial_metadata.append(
+                {
+                    "design_run_index_zero_based": run_index,
+                    "chronological_trial_in_run": trial_index,
+                    "condition_column": condition,
+                    "condition_id": condition_ids[condition],
+                    "onset_tr": onset,
+                }
+            )
+    folds = np.empty(2, dtype=object)
+    folds[0] = np.asarray([0], dtype=np.int16)
+    folds[1] = np.asarray([1], dtype=np.int16)
+    global_design = tmp_path / "global_design.npy"
+    np.save(
+        global_design,
+        {
+            "design": design,
+            "condition_ids": condition_ids,
+            "session_indicator": np.asarray([[1, 2]], dtype=np.int16),
+            "xvalscheme": folds,
+            "run_metadata": run_metadata,
+            "trial_metadata": trial_metadata,
+            "tr": 1.5,
+            "stimdur": 3.0,
+        },
+    )
+    return batch, global_design, session_items
+
+
+def _cross_session_args(batch: Path, global_design: Path):
+    return SimpleNamespace(
+        batch=str(batch),
+        subject="sub-01",
+        sessions="02,01",
+        global_design=str(global_design),
+        profile="generic",
+        output_root=None,
+        chunklen=8,
+        seed=7,
+    )
+
+
+def test_run_glm_cross_session_freezes_plan_and_writes_report(
+    tmp_path: Path, monkeypatch
+):
+    batch, global_design, _ = _cross_session_batch_fixture(tmp_path)
+    captured = {}
+
+    def fake_run(**kwargs):
+        captured.update(kwargs)
+        assert kwargs["prevalidated_experiment"].trials == 4
+        assert kwargs["prevalidated_surface_check"]["functional_files"] == 4
+        assert kwargs["prevalidated_mask_check"]["selected_vertices"] == 4
+        return {
+            "valid": True,
+            "manifest": str(kwargs["output_root"] / "analysis_manifest.json"),
+        }
+
+    monkeypatch.setattr("fmri_pipeline.cli.run_cross_session_experiment", fake_run)
+
+    assert _run_glm_cross_session(
+        _cross_session_args(batch, global_design)
+    ) == 0
+
+    plan = json.loads(
+        (tmp_path / "batch_glm_cross_session_plan.json").read_text()
+    )
+    report = json.loads(
+        (tmp_path / "batch_glm_cross_session.json").read_text()
+    )
+    assert plan["glm_execution_mode"] == "cross-session"
+    assert [
+        (row["session"], row["run"]) for row in plan["run_order"]
+    ] == [("ses-01", "run-01"), ("ses-02", "run-01")]
+    assert plan["output_root"].endswith("glm_cross_session/sub-01")
+    assert report["valid"] is True
+    assert report["plan_id"] == plan["plan_id"]
+    assert captured["surface_roots"]["ses-01"] != captured["surface_roots"][
+        "ses-02"
+    ]
+
+
+def test_cross_session_lock_conflict_preserves_existing_batch_report(
+    tmp_path: Path,
+    monkeypatch,
+):
+    batch, global_design, _ = _cross_session_batch_fixture(tmp_path)
+    report_path = tmp_path / "batch_glm_cross_session.json"
+    existing_report = {
+        "status": "completed",
+        "valid": True,
+        "sentinel": "first-writer",
+    }
+    report_path.write_text(
+        json.dumps(existing_report),
+        encoding="utf-8",
+    )
+
+    def locked_run(**_kwargs):
+        raise CrossSessionOutputLockError("synthetic lock contention")
+
+    monkeypatch.setattr(
+        "fmri_pipeline.cli.run_cross_session_experiment",
+        locked_run,
+    )
+
+    with pytest.raises(
+        CrossSessionOutputLockError,
+        match="synthetic lock contention",
+    ):
+        _run_glm_cross_session(_cross_session_args(batch, global_design))
+
+    assert json.loads(report_path.read_text(encoding="utf-8")) == existing_report
+
+
+def test_run_glm_cross_session_rejects_missing_surface_before_plan(
+    tmp_path: Path, monkeypatch
+):
+    batch, global_design, session_items = _cross_session_batch_fixture(tmp_path)
+    second = PipelineConfig.from_file(session_items[1]["config"])
+    missing = (
+        Path(second.data["outputs"]["surface_dir"])
+        / "functional/sub-01/ses-02/run-01/rh.func.fs5.nii.gz"
+    )
+    missing.unlink()
+    called = False
+
+    def fake_run(**kwargs):
+        nonlocal called
+        called = True
+        return {"valid": True}
+
+    monkeypatch.setattr("fmri_pipeline.cli.run_cross_session_experiment", fake_run)
+
+    with pytest.raises(RuntimeError, match="missing surface input"):
+        _run_glm_cross_session(_cross_session_args(batch, global_design))
+    assert not called
+    assert not (tmp_path / "batch_glm_cross_session_plan.json").exists()
 
 
 def test_cli_exposes_batch_and_pending_design_workflow():

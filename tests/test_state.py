@@ -1,6 +1,8 @@
+import json
 from pathlib import Path
 
 import sqlite3
+import threading
 import pytest
 
 from fmri_pipeline.state import StateStore
@@ -58,5 +60,119 @@ def test_existing_state_database_is_migrated_for_artifact_stats(tmp_path: Path):
             for row in state.connection.execute("PRAGMA table_info(tasks)").fetchall()
         }
         assert "output_stats_json" in columns
+    finally:
+        state.close()
+
+
+def test_planned_task_transitions_persist_dependencies_and_validation(tmp_path: Path):
+    state = StateStore(tmp_path / "state.sqlite")
+    try:
+        run_id = state.create_run(
+            tmp_path / "pipeline.yaml", run_id="run1", plan_id="plan-1"
+        )
+        state.register_task(
+            run_id,
+            "preprocess:sub-01:ses-01:run-01",
+            "preprocess_run",
+            "signature",
+            plan_id="plan-1",
+            dependencies=["fieldmap", "anatomy"],
+        )
+        state.set_task_status(
+            run_id,
+            "preprocess:sub-01:ses-01:run-01",
+            "ready",
+        )
+        state.start_task(
+            run_id,
+            "preprocess:sub-01:ses-01:run-01",
+            "preprocess_run",
+            "signature",
+        )
+        artifact = tmp_path / "run.nii.gz"
+        artifact.write_bytes(b"validated")
+        state.finish_task(
+            run_id,
+            "preprocess:sub-01:ses-01:run-01",
+            [artifact],
+            validation={"valid": True, "shape": [2, 2, 2, 3]},
+        )
+
+        record = state.task_record(
+            run_id, "preprocess:sub-01:ses-01:run-01"
+        )
+        assert record["status"] == "completed"
+        assert record["attempt"] == 1
+        assert json.loads(record["dependencies_json"]) == [
+            "fieldmap",
+            "anatomy",
+        ]
+        assert json.loads(record["validation_json"])["valid"] is True
+    finally:
+        state.close()
+
+
+def test_illegal_transition_and_plan_drift_are_rejected(tmp_path: Path):
+    state = StateStore(tmp_path / "state.sqlite")
+    try:
+        run_id = state.create_run(
+            tmp_path / "pipeline.yaml", run_id="run1", plan_id="plan-1"
+        )
+        state.register_task(
+            run_id,
+            "task",
+            "preprocess_run",
+            "signature",
+            plan_id="plan-1",
+        )
+        with pytest.raises(ValueError, match="illegal task transition"):
+            state.set_task_status(run_id, "task", "completed")
+        with pytest.raises(ValueError, match="frozen execution plan"):
+            state.register_task(
+                run_id,
+                "task",
+                "preprocess_run",
+                "changed",
+                plan_id="plan-1",
+            )
+    finally:
+        state.close()
+
+
+def test_recovery_marks_only_running_tasks_interrupted(tmp_path: Path):
+    state = StateStore(tmp_path / "state.sqlite")
+    try:
+        run_id = state.create_run(
+            tmp_path / "pipeline.yaml", run_id="run1", plan_id="plan-1"
+        )
+        for task in ("running", "pending"):
+            state.register_task(
+                run_id, task, task, task, plan_id="plan-1"
+            )
+        state.start_task(run_id, "running", "running", "running")
+
+        assert state.recover_running_tasks(plan_id="plan-1") == 1
+        assert state.task_record(run_id, "running")["status"] == "interrupted"
+        assert state.task_record(run_id, "pending")["status"] == "pending"
+    finally:
+        state.close()
+
+
+def test_worker_thread_cannot_mutate_state(tmp_path: Path):
+    state = StateStore(tmp_path / "state.sqlite")
+    errors = []
+
+    def mutate():
+        try:
+            state.create_run(tmp_path / "pipeline.yaml", run_id="worker")
+        except BaseException as error:
+            errors.append(error)
+
+    thread = threading.Thread(target=mutate)
+    thread.start()
+    thread.join()
+    try:
+        assert len(errors) == 1
+        assert "coordinator thread" in str(errors[0])
     finally:
         state.close()

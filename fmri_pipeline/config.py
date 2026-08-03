@@ -740,7 +740,10 @@ class PipelineConfig:
             )
 
         required_inputs = {}
-        if not self.design_pending:
+        if (
+            not self.design_pending
+            and target_stage in DESIGN_REQUIRED_STAGES
+        ):
             required_inputs["glm.design.path"] = Path(
                 self.data["glm"]["design"]["path"]
             )

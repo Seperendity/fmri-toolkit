@@ -328,8 +328,12 @@ def test_runs_must_be_ascending_for_shared_registration(tmp_path):
 
 def test_runnable_config_requires_external_inputs(tmp_path):
     data = minimal_config(tmp_path)
+    dcm_config = Path(data["conversion"]["dcm2bids_config"])
+    dcm_config.parent.mkdir(parents=True, exist_ok=True)
+    dcm_config.write_text("{}", encoding="utf-8")
     data["glm"]["design"]["path"] = str(tmp_path / "missing-design.npy")
     config = PipelineConfig.from_dict(data)
+    config.assert_runnable("preprocess_func")
     with pytest.raises(ConfigError, match="glm.design.path does not exist"):
         config.assert_runnable()
 
