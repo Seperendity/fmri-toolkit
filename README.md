@@ -47,9 +47,10 @@ python -m pip install -e '.[glm]'
 fmri-agent --help
 ```
 
-完整流程还需要 dcm2niix、dcm2bids、BIDS Validator、FSL 和 FreeSurfer。精确的运行时
-约束、环境变量、版本记录和工具路径规则见
-[环境、依赖和版本记录](STANDARD_PROCESSING_PROTOCOL.md#4-环境依赖和版本记录)。
+完整流程还需要 dcm2niix、dcm2bids、BIDS Validator、FSL 和 FreeSurfer；当前已验证的
+影像处理环境使用 **FSL 6.0.5** 和 **FreeSurfer 6.0.0**（代码不强制锁定这两个版本）。
+精确的运行时约束、环境变量、版本记录和工具路径规则见
+[运行环境、配置与资源管理](STANDARD_PROCESSING_PROTOCOL.md#4-运行环境配置与资源管理)。
 
 ## 快速开始
 
@@ -151,7 +152,7 @@ global design payload、profile、Type-D 限制和 cross-session 输出契约见
 | QC 与状态 | SQLite 状态、命令 JSONL、结构化 QC、自包含 HTML 和 batch 报告 |
 
 输出只会在对应模式执行后出现；完整目录、文件名、shape 和语义见
-[输出目录与归档要求](STANDARD_PROCESSING_PROTOCOL.md#17-输出目录文件语义和归档要求)。
+[状态恢复、输出管理与数据安全](STANDARD_PROCESSING_PROTOCOL.md#9-状态恢复输出管理与数据安全)。
 
 ## 文档入口
 

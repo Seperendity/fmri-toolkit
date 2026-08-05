@@ -1,92 +1,60 @@
-# fMRI 标准处理协议（DICOM -> BIDS -> Surface GLM -> masked beta）
+# fMRI 标准处理协议（DICOM → BIDS → Surface GLM → Masked Beta）
 
-本文档是 `fmri-toolkit` 当前实现的详细执行规范。README 只提供项目入口和最短主
-流程；数据要求、配置、阶段语义、科学约束、恢复方式、QC 和输出契约以本文档为准。
+本文档规定 `fmri-toolkit` 当前代码支持的标准处理流程。README 只提供项目入口和最短
+命令路径；输入契约、科学参数、阶段语义、恢复规则、质量控制和输出要求以本文档为准。
 
-文中的“必须”“拒绝”和“自动”描述当前代码会执行的检查。“建议”和“人工审核”是
-操作要求，不代表程序已经实现自动科学判定。本文档不把历史样本参数推广为新实验的
-通用规则。
+文中的被试、采集时段和扫描序列分别对应 BIDS 的 `subject`、`session` 和 `run`。
+“自动检查”表示代码会执行相应校验；“必须”和“不得”同时包括代码约束与本协议的操作
+要求；“应由审核人员确认”表示程序不能代替科学判断。
 
-## 1. 适用范围与非目标
+## 1. 适用范围、流程边界与基本原则
 
-当前实现面向一个 subject、一个或多个按采集时间排序的视觉任务 fMRI session：
+当前流程面向一个被试及其一个或多个按采集时间排序的视觉任务 fMRI session，覆盖：
 
-- 从 DICOM 发现、生成配置并转换到 BIDS。
-- 复用 `ses-01` 的 T1、FreeSurfer anatomy 和 subject 级 registration。
-- 通过一个跨 session 滚动队列预处理所有 selected runs。
-- 在 `fsaverage5` 上运行独立 session GLM，或使用外部 global design 运行一个统一的
-  cross-session GLM。
-- 导出 single-trial beta、condition 汇总、metadata、状态和 QC 记录。
+```text
+DICOM 发现与批次规划
+  → 人工审核与确认
+  → BIDS 转换、验证和映射审计
+  → 共享 T1、逐 session 场图和 FreeSurfer 准备
+  → 跨 session 滚动功能预处理
+  → 设计矩阵验证
+  → fsaverage5 表面投影
+  → 独立 session GLM 或统一 cross-session GLM
+  → beta 平滑、拼接、筛选、掩膜和质量控制
+```
 
-下列内容不是当前自动化能力：
+普通执行器的阶段顺序为：
 
-- 根据匿名目录名猜测 subject 身份或 FreeSurfer subject。
-- 自动生成或审核 global design 的科学含义。
-- 自动决定应排除哪些 run、trial、condition 或 participant。
-- 通过 FD、DVARS、tSNR 等指标自动给出科学意义上的 pass/fail。
-- 对 T1 defacing，或保证输出满足公开发布所需的完整匿名化。
-- 调度到 Slurm 等集群系统；`execution.runner` 当前只支持 `local`。
+```text
+discover → generate_config → validate_config → convert_bids
+→ bids_validate → dicom_bids_audit → anat_fieldmap
+→ freesurfer_prepare → preprocess_func → validate_design
+→ project_func_surface → glmsingle → volume_to_surface
+→ mask_betas → qc_report
+```
 
-## 2. 数据和采集协议要求
+`--stage` 表示执行到指定终点，并包含依赖链；它不表示只运行该阶段。推荐使用
+`run-preprocess-sessions` 完成多 session 预处理，使用 `run-glm-sessions` 或
+`run-glm-cross-session` 完成后续分析。`run-batch` 保留为逐 session 的通用兼容入口。
 
-### 2.1 Subject 与 session
+流程遵守以下原则：
 
-一个 batch 固定对应一个 BIDS subject。`plan-batch` 将 `--data-root` 下每个非隐藏一级
-子目录视为一次采集；固定辅助目录 `Session_design/` 不参与 session 发现。
+- 一个 batch 只对应一个 BIDS 被试；身份、session 顺序、run 映射和 FreeSurfer 映射
+  不得根据匿名目录名自行推测。
+- `ses-01` 提供共享 T1 和 registration；场图、功能像、状态和质量控制仍按 session
+  分别管理。
+- 自动生成的配置、清单和计划必须先审核，再用于正式处理。
+- 程序验证通过只说明输入和产物满足代码约束，不等于科学质量通过。
+- 参考数据中的 run 数、volume 数和试次数不得直接作为新数据的默认值。
 
-session 时间按以下优先级确定：
+当前代码不会自动决定应排除哪些被试、run、试次或 condition，不会根据 FD、DVARS、
+tSNR 等指标自动给出科学结论，也不执行 T1 去面部处理。执行器只支持本地运行，不负责
+提交 Slurm 等集群作业。
 
-1. DICOM sidecar 的 `AcquisitionDateTime`。
-2. acquisition、series 或 study date/time 的可用组合。
-3. 目录名中最后一个 `YYYYMMDD_HHMMSS` 模式。
+## 2. 输入数据与采集约束
 
-时间必须可解析且唯一。排序后依次标记为 `ses-01`、`ses-02` 等；手工重排
-`batch.yaml` 会在加载时被拒绝。
-
-### 2.2 T1 与场图
-
-当前 batch 协议固定要求：
-
-- `ses-01` 恰好包含一个 T1w series。
-- `ses-02` 及以后不能包含 T1w series。
-- 每个 session 都有 Siemens phasediff 场图所需的 `magnitude1`、`magnitude2` 和
-  `phasediff`。
-- `ses-01/run-01` 必须在 selected runs 中，用于创建共享 registration。
-
-场图和 BOLD 属于各自 session；T1 及其结构像派生物由所有 session 共享。
-
-### 2.3 BOLD 协议
-
-发现层将 `SeriesDescription` 转为小写后，只把同时包含 `task` 且
-`Modality: MR` 的 series 归类为 BOLD；生成的 dcm2bids 配置使用
-`SeriesDescription: TASK*`。因此当前协议预期任务 series description 以大写
-`TASK` 开头；不满足时可能出现“发现为 BOLD、转换规则未匹配”的差异，必须在
-batch manifest 审核时修正。
-
-规划器按 DICOM `SeriesNumber` 排序这些 BOLD series，并映射为 `run-01`、
-`run-02` 等。source directory 先用规范化 description 匹配，再用 series number
-消歧；DICOM file count 是该匹配目录中所有普通文件的数量，不按扩展名过滤，因此
-series 目录不应混入说明文件或其他辅助文件。
-
-DICOM/BIDS audit 遍历完整 `run_mapping`，包括 `selected: false` 的 BOLD；只有设计、
-GLM 和后续分析输入限定为 selected runs。运行时要求 selected runs 的 BIDS metadata
-包含并保持一致的：
-
-- `RepetitionTime`
-- `SliceTiming` 项数
-- `EffectiveEchoSpacing`
-- `PhaseEncodingDirection`
-
-功能预处理的 `epi_reg` 当前只接受 `PhaseEncodingDirection: j` 或 `j-`。配置只支持
-`dummy_scans: 0` 和 `distortion_correction: siemens_phasediff`。
-
-两种 single-session GLM（`surface_first` 和 `volume_first`）共用输入检查，均要求
-TR 为 1.5 秒。不同 TR 的数据不能直接使用任一 single-session 模式；预处理本身仍从
-每个 BOLD JSON 读取实际 TR。generic cross-session 的 TR 规则见第 13.2 节。
-
-## 3. 输入目录及命名约定
-
-### 3.1 推荐布局
+`plan-batch --data-root` 应指向同一被试全部采集 session 的共同父目录。固定辅助目录
+`Session_design/` 不参与 session 发现，其他非隐藏一级子目录均被视为一次采集：
 
 ```text
 <SUBJECT_SOURCE_DIR>/
@@ -95,91 +63,146 @@ TR 为 1.5 秒。不同 TR 的数据不能直接使用任一 single-session 模�
 ├── ...
 └── Session_design/
     ├── ses-01_design.npy
-    ├── ses-02_design.npy
-    └── ...
+    └── ses-02_design.npy
 ```
 
-原始 DICOM 应保持只读。`--workdir` 必须与源数据分离，并预留 BIDS、中间 NIfTI、
-surface、GLM、beta、日志和 QC 所需空间。
+原始 DICOM 应保持只读，`--workdir` 必须与源数据分离。规划器优先使用 DICOM 中的
+`AcquisitionDateTime`，其次使用可组合的 acquisition、series 或 study 日期时间，最后
+使用目录名中最后一个 `YYYYMMDD_HHMMSS`。时间必须能够解析且互不重复；按时间排序后
+依次标记为 `ses-01`、`ses-02` 等。发现顺序错误时应修正输入并重新规划，不得手工重排
+`batch.yaml`。
 
-### 3.2 Session design 文件名
+当前采集协议要求：
 
-`plan-batch --design-root` 和 `attach-design` 会在 design root 下递归查找以下名称。
-其中 `<SUBJECT>` 是规范化后的 `sub-XX`，`<SESSION>` 是 `ses-XX`：
+- `ses-01` 恰好包含一个 T1w，后续 session 不得包含 T1w。
+- 每个 session 都包含 Siemens 双回波 GRE 场图所需的 `magnitude1`、`magnitude2` 和
+  `phasediff`。
+- 每个 session 至少包含一个任务 BOLD 序列。
+- `ses-01/run-01` 必须在选中的 runs 中，用于生成被试级共享 registration。
+- 每个被试必须提供明确的 FreeSurfer subject 映射；新规划默认复用已有 reconstruction。
+
+发现代码把 `SeriesDescription` 转为小写后识别包含 `task` 的 MR 序列，而生成的
+dcm2bids 配置使用 `SeriesDescription: TASK*`。因此标准输入应使任务序列说明以大写
+`TASK` 开头；不满足时，发现与转换规则可能不一致，必须在批次清单中发现并修正。
+
+BOLD 序列按 DICOM `SeriesNumber` 排序并映射为 `run-01`、`run-02` 等。DICOM/BIDS
+审计覆盖完整 run 映射，包括未被选入后续分析的 BOLD；设计验证、GLM 和 beta 处理
+只使用选中的 run。当前功能预处理只支持 `PhaseEncodingDirection` 为 `j` 或 `j-`、
+Siemens phasediff 畸变校正以及 `dummy_scans: 0`。
+
+## 3. 设计矩阵、试次与元数据契约
+
+session design 可以在规划时提供，也可以在预处理后通过 `attach-design` 补充。推荐命名
+为 `<SESSION>_design.npy`，解析器也接受下列形式，其中方括号表示可选的 `_design`：
 
 ```text
-<SUBJECT>_<SESSION>.npy
-<SUBJECT>_<SESSION>_design.npy
-<SESSION>.npy
-<SESSION>_design.npy
-session_XX.npy
-session_XX_design.npy
-session-XX.npy
-session-XX_design.npy
-XX.npy
-XX_design.npy
+<SUBJECT>_<SESSION>[_design].npy
+<SESSION>[_design].npy
+session_XX[_design].npy
+session-XX[_design].npy
+XX[_design].npy
 ```
 
-零个匹配表示设计缺失；同一 session 匹配多个文件会失败。推荐每个 session 只保留
-一个清晰的 `<SESSION>_design.npy`。
+同一 session 找不到设计时保持 `pending`；匹配多个文件时失败。支持的数组形状为
+`[runs, timepoints, conditions]` 或 `[1, runs, timepoints, conditions]`。也可以保存为
+包含 `design` 的标量对象 `.npy`，并可同时提供 `condition_ids`。
 
-### 3.3 Global design
+设计必须满足：
 
-统一 cross-session GLM 使用一个独立的 scalar object `.npy`。当前仓库只验证和消费
-该文件，不负责从 session designs 自动生成它。格式见第 9、11 和 13 节。
+- 数值有限且只能为 0 或 1，每个 TR 最多激活一个 condition。
+- run 轴覆盖 DICOM 发现的全部 BOLD 序列，不只是选中的 run。
+- `selected_run_indices` 固定等于 BIDS run 编号减 1，例如 `run-03 → 2`。
+- 每个选中的 run 满足
+  `functional volumes - drop_last_trs == design rows`，并共享一个非负
+  `drop_last_trs`。
+- `condition_ids` 如存在，必须与 condition 轴等长、非空且唯一。
 
-## 4. 环境、依赖和版本记录
+规划和 `attach-design` 的自动推导还要求每个 design run 至少包含一个事件，且各 run
+事件数一致；否则设计保持冲突状态。执行层本身支持逐 run trial 数：
 
-### 4.1 Python 安装
-
-项目元数据要求 Python 3.9 或更高版本：
-
-```bash
-python -m pip install -e '.[glm]'
-fmri-agent --help
+```yaml
+stimuli_per_run: 63          # 每个选中的 run 相同
+stimuli_per_run: [63, 62]    # 与选中的 run 一一对应
+stimuli_per_run: from_design # 执行时逐 run 计数
 ```
 
-开发环境可安装：
+因此事件数不一致的实验需要人工审核配置，不能依赖规划器自动确认。配置值、设计实际事件
+数和 GLMsingle beta trial 维度必须一致。`remove_every_n: null` 保留全部 trial；正整数
+`N` 会在每个 run 内分别删除第 `N、2N、3N…` 个 trial，不跨 run 连续计数。
 
-```bash
-python -m pip install -e '.[glm,dev]'
-```
+trial 顺序固定为 run 顺序后接各 run 内的 onset TR 顺序。独立 session GLM 使用过滤后的
+试次数计算闭区间的 `start_stim_idx` 和 `end_stim_idx`；即使只请求后面的 session，
+也会核对到最大请求 session 为止的完整 batch 前缀，使索引不受命令拆分方式影响。
 
-核心 Python 依赖包括 NumPy、PyYAML、Nibabel、Matplotlib 和 Nilearn；`glm` extra
-增加 GLMsingle 和 SciPy。
+BIDS `events.tsv` 使用 `onset = design row × TR`、`duration = glm.stimdur`，并把 trial
+类型写为 `condition-NNNN`；当前不会把数据对象中的 `condition_ids` 写入 events 文件。
 
-### 4.2 外部工具
-
-运行完整流程需要 dcm2niix、dcm2bids、BIDS Validator、FSL 和 FreeSurfer。
-
-代码明确要求 BIDS Validator 1.15.0：优先使用匹配的 `bids-validator`，否则通过
-`npx --yes bids-validator@1.15.0` 执行。后者可能需要网络和 npm 环境。
-
-代码不强制 dcm2niix、dcm2bids、FSL 或 FreeSurfer 的特定版本号。因此不能仅凭
-本文档假定环境等价。每次正式处理应记录实际可执行文件、FSL version 文件、
-FreeSurfer build stamp 和 Python package versions。
-
-### 4.3 工具环境
-
-规划时读取：
+统一 cross-session GLM 使用单独的标量对象 `.npy`，必须包含：
 
 ```text
-FSLDIR            默认 /usr/local/fsl
-FREESURFER_HOME   默认 /usr/local/freesurfer
-SUBJECTS_DIR      默认 /usr/local/freesurfer/subjects
+design, condition_ids, session_indicator, xvalscheme,
+run_metadata, trial_metadata, tr, stimdur
 ```
 
-这些路径写入各 session 的 `pipeline.yaml`。运行时从 resolved config 重建
-`FSLDIR`、`FREESURFER_HOME`、`SUBJECTS_DIR`、`FSLOUTPUTTYPE=NIFTI_GZ` 和 PATH
-前缀；规划后修改 shell 环境不会静默覆盖已固化路径。
+可以附加 `excluded_trial_metadata`。`session_indicator` 必须是按时间连续、从 1 开始的
+session 标签；`xvalscheme` 必须为每个 session 提供一个 leave-one-session-out fold；
+run 和 trial metadata 必须与设计顺序一致。默认 `generic` profile 不固定数组形状和重复
+次数，但要求至少两个 session、有限正数 TR/stimdur，并逐项核对 run metadata 与冻结的
+batch。代码还提供两个 sub04 专用 profile，它们只适用于对应的已审核实验，不得作为
+其他数据的默认规则。
 
-在普通 orchestrator 中，外部命令的解析路径、size、mtime，FSL/FreeSurfer version
-文件，以及 GLMsingle、Nibabel、NumPy、SciPy 版本会进入相应 stage 的 toolchain
-fingerprint。滚动预处理计划的覆盖范围见第 16.2 节。
+## 4. 运行环境、配置与资源管理
 
-## 5. 配置生成、审核与确认
+项目要求 Python 3.9 或更高版本。完整流程还依赖 dcm2niix、dcm2bids、BIDS Validator、
+FSL 和 FreeSurfer。代码要求 BIDS Validator 1.15.0：优先使用匹配版本的
+`bids-validator`，否则调用 `npx --yes bids-validator@1.15.0`，后者可能需要网络。
 
-### 5.1 Batch 规划
+当前已验证的影像处理环境使用 FSL 6.0.5 和 FreeSurfer 6.0.0，但代码不强制这两个
+版本，也不锁定 dcm2niix 或 dcm2bids 的版本。正式处理必须记录实际可执行文件和软件
+版本；其他版本能够运行不代表结果与已验证环境等价。
+
+规划器读取并固化以下工具路径：
+
+```text
+FSLDIR           默认 /usr/local/fsl
+FREESURFER_HOME  默认 /usr/local/freesurfer
+SUBJECTS_DIR     默认 /usr/local/freesurfer/subjects
+```
+
+运行时从配置重建工具环境；规划后修改 shell 变量不会改变已有 batch。迁移机器时应更新
+配置并重新审核。
+
+新规划使用的主要科学参数为：T1 BET fraction 0.5、WM threshold 0.5、GM threshold
+0.4；默认从各 BOLD sidecar 读取 slice timing；输出体素为 2 mm 各向同性。默认
+`surface_first` 模式固定使用 LH 后 RH、stimdur 3.0 秒、完整 Type-D 选项、
+`fsaverage5`、4 mm beta 平滑、trilinear 投影、projection fraction 0.5、cortex only，
+且 GLM 前不平滑功能像表面数据。
+
+普通逐 session `preprocess_func` 使用 `preprocessing.max_parallel_runs`，默认 1，并且
+不得超过 `execution.max_cpus`。推荐的滚动预处理队列改用 batch 级资源限制，代码默认值
+如下：
+
+```yaml
+max_session_prepare_workers: 2
+max_run_workers: 10
+max_heavy_workers: 10
+max_io_workers: 6
+applywarp_memory_gb: 48.0
+mri_convert_memory_gb: 8.0
+memory_budget_gb: 600.0
+memory_reserve_gb: 300.0
+glm_session_workers: 2
+max_attempts: 1
+```
+
+有效内存预算取配置预算与“系统或 cgroup 可用内存减 reserve”之间的较小值，并且必须
+至少容纳一个最大任务的预留内存。`max_run_workers` 还受当前 CPU 亲和性限制。
+这些参数只控制并发准入，不是操作系统级内存或 CPU 隔离；正式运行前必须根据机器和
+其他负载调整。一个 subject workdir 同一时间只允许一个滚动预处理协调器。
+
+## 5. 批次规划、审核与确认
+
+设计已经准备好时，推荐使用：
 
 ```bash
 fmri-agent plan-batch \
@@ -193,10 +216,11 @@ fmri-agent plan-batch \
   --anatomy-session ses-01
 ```
 
-设计尚未完成时可省略 `--design-root`。`--runs 01 02 ...` 会把同一显式选择应用到
-每个 session；省略时每个 session 使用发现到的全部 BOLD series。
+设计尚未完成时省略 `--design-root`。`--runs 01 02 ...` 会把同一选择应用到每个
+session；省略时分别使用各 session 发现的全部 BOLD。`--slice-timing-file` 只用于明确
+复现经过审核的固定 fractional timing 文件。
 
-规划生成：
+规划只发现数据并写入：
 
 ```text
 <SUBJECT_WORKDIR>/
@@ -204,57 +228,21 @@ fmri-agent plan-batch \
 ├── batch_manifest.tsv
 └── ses-XX/
     ├── pipeline.yaml
-    ├── dcm2bids_config.json
     ├── run_manifest.json
+    ├── dcm2bids_config.json
     └── dry_run.json
 ```
 
-`batch.yaml` 包含 session 顺序、共享 anatomy 来源、每个 session 的配置路径和
-`batch_execution` 资源策略。每个 session 仍有独立配置、状态库、日志和 QC 目录。
+审核人员至少应核对：
 
-### 5.2 生成配置的主要默认值
+1. 被试身份、session 时间和源目录一一对应。
+2. `ses-01` 包含唯一 T1，后续 session 共享该 anatomy。
+3. TASK 序列、`SeriesNumber` 和 run 编号映射正确。
+4. TR、SliceTiming 项数、EffectiveEchoSpacing、相位编码方向和 DICOM 数量合理。
+5. 双回波 EchoTime 与推导的 delta TE 正确。
+6. 设计、试次规则、FreeSurfer 映射、输出路径和资源预算符合实验方案。
 
-新规划使用：
-
-```yaml
-anatomical:
-  bet_fraction: 0.5
-  wm_threshold: 0.5
-  gm_threshold: 0.4
-preprocessing:
-  slice_timing: {mode: from_bids}
-  dummy_scans: 0
-  distortion_correction: siemens_phasediff
-  output_voxel_size: [2.0, 2.0, 2.0]
-  max_parallel_runs: 1
-glm:
-  mode: surface_first
-  hemispheres: [lh, rh]
-  fallback_model: typeb_if_typed_missing
-  stimdur: 3.0
-surface:
-  space: fsaverage5
-  smoothing_fwhm: 4.0
-beta_extraction:
-  remove_every_n: null
-execution:
-  runner: local
-  max_cpus: 4
-  max_memory_gb: 64
-  overwrite: false
-```
-
-设计 pending 时生成器可能暂存 `stimuli_per_run: 105`，但设计相关参数仍是 blocking
-状态，不能进入 GLM。这是兼容占位值，不是新实验的科学默认；关联设计或人工审核配置
-后必须以实际设计为准。
-
-`execution.max_memory_gb` 是 session 配置中的资源声明，不实施进程级内存隔离。
-滚动队列使用另一组可执行的 admission limits，见第 8 节。
-
-### 5.3 人工审核
-
-确认前至少检查：subject 身份和 session 时间、唯一 T1、BOLD/run 映射、场图、TR、
-slice timing、phase encoding、FreeSurfer 映射、design、trial 规则、输出路径和资源预算。
+确认后执行：
 
 ```bash
 fmri-agent confirm-batch \
@@ -262,82 +250,13 @@ fmri-agent confirm-batch \
   --reviewer <REVIEWER>
 ```
 
-该命令只把 `needs_confirmation` 参数标为 confirmed，并记录 reviewer。`missing` 或
-`conflict` 不会被放行。设计 pending 时仍可执行到功能预处理，但不能进入
+该命令只把 `needs_confirmation` 改为 `confirmed` 并记录审核人员；`missing` 和
+`conflict` 不会被放行。设计 pending 时可以完成影像预处理，但不能进入
 `validate_design` 及后续阶段。
 
-## 6. Batch、subject、session 和 run 的关系
+## 6. BIDS 转换与影像预处理
 
-### 6.1 公共 stage DAG
-
-```text
-discover
--> generate_config
--> validate_config
--> convert_bids
--> bids_validate
--> dicom_bids_audit
--> anat_fieldmap
--> freesurfer_prepare
--> preprocess_func
--> validate_design
--> project_func_surface
--> glmsingle
--> volume_to_surface
--> mask_betas
--> qc_report
-```
-
-`--stage` 表示执行到该终点，不表示只运行该 stage。普通 orchestrator 从依赖链起点
-检查可复用性，只执行签名或产物不再有效的阶段。
-
-### 6.2 Subject 级共享与 session 私有项
-
-batch 内共享 `ses-01` T1 派生物、FreeSurfer reconstruction 和
-`preproc/<subject>/reg_output/`。BIDS session、场图、功能 run、配置、状态库、GLM、
-surface、masked beta、日志和 QC 属于各 session。滚动队列预检私有输出不能碰撞。
-
-### 6.3 两种 batch 执行器
-
-推荐的功能预处理入口是 `run-preprocess-sessions`：所有 session 的 runs 进入同一个
-subject 级队列。`run-batch` 按 `batch.yaml` 顺序逐 session 运行公共 stage DAG，用于
-兼容执行、surface 准备和其他按 stage 到终点的工作。
-
-## 7. T1、场图和共享解剖产物
-
-### 7.1 T1 处理
-
-`ses-01` 依次执行 `bet2 -f 0.5`、`fast -B -I 10 -l 10`，将 PVE2 以 0.5 threshold
-二值化为 WM，将 PVE1 以 0.4 threshold 二值化为 GM。主要产物位于：
-
-```text
-preproc/<subject>/ses-01/anat_fieldmap/
-├── T1_brain.nii.gz
-├── T1_brain_pve_*.nii.gz
-├── T1_brain_restore.nii.gz
-├── T1_brain_seg.nii.gz
-├── T1_wmseg.nii.gz
-└── T1_gm_mask.nii.gz
-```
-
-后续 session 的 `t1_selector.strategy` 为 `shared_session_preprocessed`，并显式记录
-source session、T1 路径和 anatomy preproc 目录。
-
-### 7.2 场图处理
-
-每个 session 对 magnitude1 执行 `bet2 -f 0.5`，腐蚀 brain mask 一次，再执行
-`fsl_prepare_fieldmap SIEMENS`。delta TE 来自双回波 metadata。输出为
-`fmap_mag_brain1.nii.gz`、`fmap_mag_brain.nii.gz` 和 `fmap_rads.nii.gz`。
-
-### 7.3 FreeSurfer
-
-新规划默认 `freesurfer.mode: existing`，要求映射 subject 存在 `mri/brainmask.mgz`、
-`surf/lh.white` 和 `surf/rh.white`。`recon_all` 模式执行
-`recon-all -s <name> -i <T1> -all`，必须在确认前审核资源和 subject 名称。
-
-## 8. 功能预处理阶段及资源要求
-
-### 8.1 推荐命令
+推荐一次启动所有 session 的滚动预处理队列：
 
 ```bash
 fmri-agent run-preprocess-sessions \
@@ -345,476 +264,58 @@ fmri-agent run-preprocess-sessions \
   --sessions all
 ```
 
-`--sessions` 也接受 `01,02,03`。如果只请求 later sessions，计划自动加入 dependency-only
-`ses-01`，并只处理其 `run-01` 以生成共享 registration。
+`--sessions` 也接受 `01,02,03`。如果只请求后续 session，计划会自动加入仅作为依赖的
+`ses-01`，并只运行其 `run-01` 以准备共享 registration。
+`--skip-prepare` 要求转换、anatomy、FreeSurfer 和场图产物已经存在且可恢复；`--force`
+只接受到 `freesurfer_prepare` 为止的准备阶段，已有冻结计划后不允许再 force 准备阶段。
 
-`--skip-prepare` 不生成 conversion、anatomy、FreeSurfer 或场图，而是要求这些产物
-已存在并通过恢复检查。`--force` 只接受到 `freesurfer_prepare` 为止的准备
-stage；已有冻结 `batch_preprocess_plan.json` 时不允许再 force 任何准备 stage。
+准备阶段首先运行 dcm2bids、整理 BIDS 元数据、删除 `tmp_dcm2bids`，再执行正式 BIDS
+Validator 和 DICOM/BIDS 映射审计。设计尚未提供时可以缺少 `events.tsv`，但 Validator
+错误、映射不唯一、DICOM 数与 NIfTI volume 数不一致或关键元数据审计失败都会阻止
+当前 session。`qc/bids_validation.json` 和 `qc/dicom_bids_audit.json` 必须为
+`valid: true`。
 
-### 8.2 准备与 run phase
+共享 anatomy 固定由 `ses-01` 生成：`bet2 -f 0.5` 完成脑提取，FAST 使用
+`-B -I 10 -l 10`，PVE2 和 PVE1 分别按 0.5 和 0.4 生成 WM/GM mask。每个 session
+独立对 magnitude1 做脑提取和一次腐蚀，再使用本 session 的 delta TE 调用
+`fsl_prepare_fieldmap SIEMENS`。下游任务只有在共享 T1 派生物和本 session 场图通过
+文件存在性、图像形状、仿射及有限值检查后才会解锁。
 
-队列按依赖准备 DICOM/BIDS、BIDS validation、DICOM/BIDS audit、共享 anatomy、每
-session 场图和 FreeSurfer。准备完成的 session 可以立即释放 runs，不等待全部 session。
+FreeSurfer 默认 `mode: existing`，要求映射目录至少存在 `mri/brainmask.mgz`、
+`surf/lh.white` 和 `surf/rh.white`。`recon_all` 模式会运行完整 `recon-all`，必须在规划
+确认前审核资源和 subject 名称。
 
-每个 run 拆为三个可恢复 phase：
+每个选中的 run 被拆成三个可恢复阶段：
 
 ```text
-epi_ready:  slicetimer -> mcflirt -> epi_reg
+epi_ready:  slicetimer → mcflirt → epi_reg
 applywarp:  applywarp --interp=spline
-downsample: mri_convert --voxsize 2 2 2
+downsample: mri_convert → 配置的 2 mm 各向同性输出
 ```
 
-TR、slice timing、echo spacing 和 phase encoding 来自对应 BOLD sidecar。默认将
-`SliceTiming / TR` 写入 `slice_timing_fraction.txt`；规划时的 `--slice-timing-file`
-可指定已审核的 `[0,1)` fractional timing。预处理保留全部 volumes；`drop_last_trs`
-只在设计验证和 GLM 输入应用。
-
-### 8.3 Registration-ready 依赖
-
-`ses-01/run-01` 在 `epi_ready` 后生成 native one-volume registration，在 `downsample`
-后生成 downsampled 4D registration：
-
-```text
-reg_output/register.dof6.dat
-reg_output/init.register.dof6.dat
-reg_output/register.dof6.dat.mincost
-reg_output/register.dof6.dat.param
-reg_output/register.downsampledfunc.dof6.dat
-reg_output/init.register.downsampledfunc.dof6.dat
-reg_output/register.downsampledfunc.dof6.dat.mincost
-reg_output/register.downsampledfunc.dof6.dat.param
-```
-
-later-session volume preprocessing 不依赖 registration，可与其并行；
-`project_func_surface` 及后续 surface 工作必须等待 registration 完整。
-
-### 8.4 调度和资源默认值
-
-队列按 chronological session round-robin，各 session 内 run 升序；critical 的
-`ses-01/run-01` 优先，slot 空闲后立即补充任务。
-
-```yaml
-max_session_prepare_workers: 2
-max_run_workers: 10
-max_heavy_workers: 10
-max_io_workers: 6
-applywarp_memory_gb: 48.0
-mri_convert_memory_gb: 8.0
-memory_budget_gb: 600.0
-memory_reserve_gb: 300.0
-glm_session_workers: 2
-resource_sample_interval_seconds: 5.0
-max_attempts: 1
-```
-
-`max_run_workers` 受 CPU affinity 限制。有效内存预算为配置预算与
-`effective available memory - reserve` 的较小值，并考虑 cgroup。applywarp 按 48 GiB、
-downsample 按 8 GiB 做 admission。这些限制控制并发，不是操作系统硬内存隔离。
-
-按默认值，至少需要约 `300 + 48 = 348 GiB` effective available memory 才能接纳一个
-applywarp；低于该值会在调度前失败。较小的专用机器必须按实际可用内存显式降低
-reserve/budget，并保证有效预算仍不小于单任务 reservation，例如：
-
-```bash
-fmri-agent run-preprocess-sessions \
-  --batch <SUBJECT_WORKDIR>/batch.yaml \
-  --sessions all \
-  --memory-budget-gb 120 \
-  --memory-reserve-gb 32 \
-  --applywarp-memory-gb 48 \
-  --max-heavy-workers 1
-```
-
-CLI 可覆盖 run/heavy/I/O worker、memory budget/reserve 和 applywarp memory；策略进入
-冻结计划。应按机器和其他负载审核，而不是机械使用 10。同一 subject workdir 的
-整个规划和执行期由 `.batch_preprocess.lock` 互斥，不能同时启动两个滚动预处理协调器。
-
-### 8.5 失败策略
-
-默认不 fail-fast：普通 run 失败不阻止独立 session/run，依赖 phase 会 blocked。
-registration 失败不阻止 later-session volume 输出，但整体报告无效且 surface 不能继续。
-`--fail-fast` 会在失败后启动取消。
-
-## 9. 设计矩阵格式、run 映射和 TR 校验
-
-### 9.1 Session design
-
-接受 `(runs,timepoints,conditions)`、`(1,runs,timepoints,conditions)`，以及包含 `design`
-的 scalar object `.npy`。object 可以包含 `condition_ids`。值必须有限、为 0/1，每个 TR
-至多一个 active condition。
-
-### 9.2 规划和关联限制
-
-`plan-batch --design-root` 与 `attach-design` 自动检查要求：
-
-- run 轴覆盖 DICOM 发现的全部 BOLD series，而不只是 selected runs。
-- 每个 run 至少一个 event，且所有 run event 数一致。
-- DICOM volume count 可推导，并共同给出一个非负 `drop_last_trs`。
-
-因此当前自动规划不会从事件数不同的 design 自动生成逐 run 列表；它会报告
-`design runs have inconsistent event counts`。执行层的 variable-count 支持见第 10 节。
-
-### 9.3 Run、时间点和 TR
-
-`selected_run_indices` 固定为 BIDS run number 减 1，例如 `run-03 -> 2`。每个 selected
-run 必须满足：
-
-```text
-functional volumes - drop_last_trs == design rows
-```
-
-`drop_last_trs` 是一个 session 整数，必须对全部 selected runs 成立。GLM 输入还要求
-空间 shape、affine 和 TR 一致；`surface_first` 与 `volume_first` 均要求 TR 约等于
-1.5 秒。
-
-### 9.4 events.tsv
-
-BIDS events 使用 `onset = design row * TR`、`duration = glm.stimdur`，trial type 写为
-`condition-0001` 等。当前不会把 payload `condition_ids` 写入 `events.tsv`。
-
-## 10. 动态或固定 trial 数量的当前行为
-
-`beta_extraction.stimuli_per_run` 接受：
-
-```yaml
-stimuli_per_run: 63
-stimuli_per_run: [63, 62, 63]
-stimuli_per_run: from_design
-```
-
-整数应用于每个 selected run；列表必须与 runs 一一对应且均为正整数；`from_design`
-在执行时逐 run 计数。自动规划/关联目前只推导统一整数。手工审核后的列表和
-`from_design` 可由设计验证、`--auto-runs` 和 `mask_betas` 执行。configured counts、
-设计真实 counts 和 GLM beta trial 维必须一致。
-
-`remove_every_n: null` 保留全部 trial。正整数 N 会在每个 run 内分别去掉第
-N、2N、3N 个 trial，不跨 run 连续计数。过滤影响 beta 列、condition IDs 和 offset。
-
-## 11. condition_ids、metadata 和 stimulus offset 契约
-
-### 11.1 Session design IDs
-
-payload `condition_ids` shape 必须等于 condition 轴，字符串不能为空且唯一。
-`validate_design` 在写 events 和启动 GLM 前完成该检查，并在
-`design_validation.json` 记录是否提供及其数量。trial 顺序按 run、再按 onset TR；
-过滤后的 `sessionXX_condition_ids.npy` 与 beta 列严格对齐。
-
-### 11.2 独立 session offset
-
-`run-glm-sessions` 预检到最大请求 session 的完整 batch 前缀。未请求的前序 session
-不拟合 GLM，但其过滤后 trial 数计入 offset。metadata 使用 inclusive
-`start_stim_idx`/`end_stim_idx`，使同一 session 单独或批量请求时索引一致。
-
-### 11.3 Global design
-
-cross-session global design 必须是 scalar object dict，包含：
-
-```text
-design
-condition_ids
-session_indicator
-xvalscheme
-run_metadata
-trial_metadata
-tr
-stimdur
-```
-
-可选 `excluded_trial_metadata`。`design` 必须是有限二进制三维数组；`condition_ids`
-唯一；`session_indicator` shape 为 `(1,runs)`，1-based、连续且按时间成块；
-`xvalscheme` 每 session 一个 fold，精确等于该 session run indices。
-
-`run_metadata` 必须覆盖连续的 zero-based design run index，每行至少包含
-`design_run_index_zero_based`、`session_index`、`acquired_run_in_session`。
-
-`trial_metadata` 每行必须包含：
-
-```text
-design_run_index_zero_based
-chronological_trial_in_run
-condition_column
-condition_id
-```
-
-各行必须与设计的 run/condition 顺序一致；可选 `onset_tr`，提供时也会校验。
-generic `excluded_trial_metadata` 每行至少需要有效 `condition_id`；actual-onsets
-profile 还需要可解析的 `acquired_session` 和正整数 `acquired_run_in_session`。
-
-### 11.4 Cross-session profiles
-
-- `generic` 不固定 shape、trial 或 repetition 数，只实施通用结构和输入检查。
-- `sub04-20260723` 固定 `(81,224,1701)`、5103 trials、9 sessions、每 run 63 events、
-  run counts `[9,12,10,9,9,9,8,6,9]`、每 condition 三次且跨三 session、TR/stimdur
-  1.5/3.0。
-- `sub04-20260723-actual-onsets` 固定相同 shape/run counts 和 5101 trials；zero-based
-  global run 30、58 为 62 events，其余 63；1699 conditions 三次、2 conditions 两次，
-  前者各跨三个 session、后者各跨两个 session；TR/stimdur 为 1.5/3.0。两条 excluded
-  metadata 的 condition ID 集合必须等于两个两次重复 conditions，session/run 集合必须
-  等于两个短 runs；当前不核对特定 condition-run 配对或 excluded onset。
-
-固定 profile 还要求每个半球 10242 个 surface vertices，且 LH/RH mask 合计选中
-2374 个 vertices。它们只能用于对应已审核实验，不能作为其他 subject 的默认规则。
-
-## 12. Surface 投影和空间约定
-
-默认 `surface_first` 先把 `f_downsampled.nii.gz` 以 downsampled registration、trilinear、
-projection fraction 0.5、cortex only 投影到 LH/RH native surface，再转到未平滑的
-`fsaverage5`。GLM 输入前不平滑；single-trial beta 拟合后才做 4 mm FWHM smoothing。
-
-```text
-surface/functional/<subject>/<session>/run-XX/
-├── lh.func.nativesurface.nii.gz
-├── rh.func.nativesurface.nii.gz
-├── lh.func.fs5.nii.gz
-└── rh.func.fs5.nii.gz
-```
-
-投影后检查四维 shape 和时间点。LH 后 RH 是模型、拼接和 mask 的固定顺序。
-
-## 13. GLMsingle 输入、双半球模型及 fallback
-
-### 13.1 独立 session 模型
-
-```bash
-fmri-agent run-glm-sessions \
-  --batch <SUBJECT_WORKDIR>/batch.yaml \
-  --subject sub-XX \
-  --sessions 01,02,03
-```
-
-每个请求 session 拟合一个独立模型，从 `validate_design` 运行到 `qc_report`，并严格
-核对 frozen batch 的已预处理 runs。请求 session 默认最多并行 2 个，可用
-`--max-parallel-sessions` 覆盖；session 内固定先 LH 后 RH。
-
-计划写 `batch_glm_sessions_plan.json`，报告写 `batch_glm_sessions.json`。输入 surface
-BOLD 以 float64 送入 GLMsingle，GLM 前不平滑。三项 Type-D options 必须为 true。
-
-每侧恢复优先 Type-D；缺失时可记录 Type-B。最终导出选择双半球共同模型：两侧都有
-Type-D 则都用 Type-D；任一侧缺 Type-D 时两侧必须都有 Type-B，否则失败。
-
-### 13.2 统一 cross-session 模型
-
-cross-session 命令只消费已有 `lh/rh.func.fs5.nii.gz`，不会生成 surface BOLD。先执行：
-
-```bash
-fmri-agent run-batch \
-  --batch <SUBJECT_WORKDIR>/batch.yaml \
-  --sessions 01,02,03 \
-  --from-stage validate_design \
-  --stage project_func_surface
-```
-
-再执行：
-
-```bash
-fmri-agent run-glm-cross-session \
-  --batch <SUBJECT_WORKDIR>/batch.yaml \
-  --subject sub-XX \
-  --sessions 01,02,03 \
-  --global-design <GLOBAL_DESIGN.npy>
-```
-
-至少两个 session；所有 session 科学设置必须一致并使用 `surface_first`、LH/RH 顺序和
-完整 Type-D options。global design run metadata 必须与 frozen batch session/run 逐项
-相同。
-
-`generic` profile 只校验 global-design payload 内的 `tr` 和 `stimdur` 为有限正数，当前
-不会再与 BOLD sidecar 中的 TR 自动交叉核对；这项一致性必须在 global design 审核时
-人工确认。两个固定 sub04 profile 才强制 1.5/3.0 秒。
-
-该模式对所有 selected runs 拟合一个模型，使用 leave-one-session-out，先 LH 后 RH。
-默认 `profile=generic`、`chunklen=2500`、`seed=0`，输出到
-`<workdir>/glm_cross_session/<subject>`；自定义 output root 必须在 batch workdir 内。
-
-cross-session 只接受 Type-D，无 Type-B fallback。surface/mask 输入先检查 finite、
-geometry 并计算 SHA-256。计划为 `batch_glm_cross_session_plan.json`，报告为
-`batch_glm_cross_session.json`。schema 3 `analysis_manifest.json` 位于输出根内；
-lock 是输出根的同级隐藏文件 `<parent>/.<output-name>.cross-session.lock`，不在输出根内。
-
-## 14. Beta 平滑、拼接、过滤和 mask
-
-### 14.1 独立 session
-
-surface-first 原始和平滑 beta 位于 `surface/full/<subject>/`，文件为
-`{hemi}.betas_sessionXX.fs5.nii.gz` 和 `{hemi}.betas_sessionXX.fs5_sm.nii.gz`。
-
-`mask_betas` 先按 LH/RH 拼接 vertices，再逐 run 过滤 trial columns，随后以同一半球
-顺序拼接 `{hemi}.nsdgeneral.mgz` mask。最终 shape 为：
-
-```text
-(N_mask_vertices, N_retained_trials)
-```
-
-```text
-masked_betas/full/<subject>/fsaverage5/
-├── sessionXX_betas.npy
-├── sessionXX_metadata.npy
-└── sessionXX_condition_ids.npy   # payload 提供 condition_ids 时
-```
-
-metadata 包含 session、trial 数、inclusive start/end index、shape 和 vertex 数。
-
-### 14.2 Cross-session
-
-`<cross-output>/masked_betas/full/<subject>/fsaverage5/` 包含：
-
-```text
-global_betas.npy
-sessionXX_betas.npy
-sessionXX_metadata.npy
-condition_mean_betas.npy
-condition_ids.npy
-condition_trial_indices.npy
-condition_repetitions.npy
-trial_metadata.npy
-excluded_trial_metadata.npy
-run_metadata.npy
-session_offsets.json
-```
-
-global/session betas 为 float64。`condition_trial_indices.npy` 用 `-1` 填充不同 repetition
-的空位，condition mean 忽略负数 padding。已有输出必须与本次计算逐值一致，否则失败。
-
-## 15. QC 生成、程序化检查和人工目视检查
-
-主要 QC 包括 `bids_validation.json`、`dicom_bids_audit.json`、
-`preprocess_func_execution.json`、`design_validation.json`、
-`functional_surface_projection.json`、`glm_input_validation.json`、
-`glm_execution*.json`、`surface_validation.json`、`preprocessing_visual_qc.json`、
-`qc_summary.json` 和自包含 `qc_report.html`。
-
-`run-preprocess-sessions` 停在 `preprocess_func`，不自动生成 HTML。可从现有输出重建：
-
-```bash
-fmri-agent build-qc-report \
-  --config <SUBJECT_WORKDIR>/ses-01/pipeline.yaml
-```
-
-`--runs 01 02` 可限制 runs。该命令覆盖 QC 报告，但不运行 stage 或更新 state。
-
-报告尽可能覆盖 T1、组织 mask、FreeSurfer ribbon、场图、slice timing、motion/Power
-FD、voxel shift、BOLD-to-T1、重采样、DVARS、global signal、carpet、tSNR 和 surface
-tSNR。缺失 reportlet 输入产生 warning，不是自动科学失败。
-
-Power FD 使用 MCFLIRT 前三列旋转、后三列平移和 50 mm 头半径。0.5 mm 只是视觉
-参考线，DVARS 保留 BOLD intensity units。
-
-`qc_summary.valid` 只表示纳入的 execution tasks 都 completed。代码固定写
-`visual_review_required: true` 和 `automatic_scientific_pass: null`。reviewer 仍必须目视
-检查；当前没有人工 QC hard gate 或自动数据排除。
-
-## 16. 状态记录、fingerprint、恢复和定向重跑
-
-### 16.1 普通 stage
-
-每个 session 的 `state.sqlite` 保存状态、stage signature、输出和 stat。signature 组合
-implementation、上游 chain、相关配置、外部输入和 toolchain。普通输出复用检查
-`path + size + mtime_ns`；部分外部输入使用 SHA-256，不能宣称所有输出逐内容哈希。
-
-```bash
-fmri-agent status --config <pipeline.yaml> [--run-id <RUN_ID>]
-fmri-agent resume \
-  --config <pipeline.yaml> \
-  --stage <TARGET_STAGE> \
-  [--run-id <RUN_ID>]
-```
-
-`run` 只处理一个 `pipeline.yaml`；`run-batch` 从已确认的 `batch.yaml` 选择 session，
-再为每个 session 调用同一个普通 orchestrator。`run-batch --sessions all` 是默认值；
-逗号列表会去重并按 batch 时间顺序执行，不会自动补入依赖 session。
-
-`--stage` 是包含依赖链的终点；`--from-stage` 是包含在执行链中的起点，不是“之后”。
-未指定起点时从 `discover` 开始。`--force <stage>` 重建该 stage，并级联重建本次执行链
-后续 stages；force stage 必须位于 `--from-stage` 到 `--stage` 的闭区间内，只应用于
-定位清楚的修复。
-
-`run-batch` 将报告写入 `batch_run_<stage>.json`。除目标 stage、force stage 和逐 session
-结果外，报告还记录规范化并按 batch 排序的 `requested_sessions`，以及实际请求的
-`start_stage`；未指定 `--from-stage` 时后者为 `null`。
-
-### 16.2 滚动预处理
-
-首次运行写 schema 2 `batch_preprocess_plan.json`，包含 input、task DAG、输出所有权、
-资源策略、实现和 toolchain identity。计划的 `toolchain_fingerprints` 对每个 included
-session 分别记录 `convert_bids`、`bids_validate`、`anat_fieldmap`、
-`freesurfer_prepare` 和 `preprocess_func`，覆盖滚动执行器实际使用的转换、验证、FSL、
-FreeSurfer 和功能预处理工具。旧的单值 `toolchain_fingerprint` 继续保留为
-`ses-01/preprocess_func` 兼容摘要。已有计划与当前输入/策略不同时，在新处理前拒绝；
-已有计划也拒绝 `--force` preparation stage。
-
-状态位于各 session state；活动和回执位于 `logs/batch_task_runtime/activity/` 与
-`receipts/`。回执核对 path/size/mtime，并结合 phase 语义检查 NIfTI、finite、volume、
-motion 和 timing。损坏输出标 stale、重命名为 `.invalid-*` 后重建。
-
-同 host 的匹配 orphan command 会被等待和接管；另一 host 的 live activity 被拒绝。
-interrupted、stale、blocked tasks 重启后回到 pending。failed task 只在
-`--retry-failed` 且 attempt 小于 `max_attempts` 时重试；默认 1 不提供额外重试机会。
-
-### 16.3 GLM 计划和 manifest
-
-两种 batch GLM 使用 versioned plan：分析选择变化时只按旧 `plan_id` 归档计划文件，
-再写新计划；这不会自动归档 cross-session output root。cross-session manifest 记录
-global design、surface/mask、参数、双半球模型和 exports。若既有
-`analysis_manifest.json` identity 与新实验不同，命令直接失败，必须改用新的
-`--output-root`，或在人工归档旧输出后重试。
-
-只有 manifest identity 匹配时才进入恢复；此时 Type-D、DESIGNINFO 或输出 SHA-256
-不匹配的结果文件会重命名为 `.invalid-*` 后重建。
-
-## 17. 输出目录、文件语义和归档要求
-
-```text
-<SUBJECT_WORKDIR>/
-├── batch.yaml
-├── batch_manifest.tsv
-├── batch_preprocess_plan.json
-├── batch_preprocess_report.json
-├── batch_run_preprocess_func.json
-├── batch_glm_sessions_plan.json
-├── batch_glm_sessions.json
-├── batch_glm_cross_session_plan.json
-├── batch_glm_cross_session.json
-├── glm_cross_session/<subject>/
-├── logs/batch_preprocess_telemetry.jsonl
-├── preproc/<subject>/
-│   ├── reg_output/
-│   └── ses-XX/run-XX/
-└── ses-XX/
-    ├── pipeline.yaml
-    ├── state.sqlite
-    ├── bids/
-    ├── glm/
-    ├── surface/
-    ├── masked_betas/
-    ├── logs/
-    └── qc/
-```
-
-文件只在相应模式运行后生成。为可追溯性，建议归档确认后的 configs、manifest、计划、
-resolved configs、命令日志、状态、QC、最终 beta/metadata 和实际软件环境。长期保存
-服从机构数据政策。
-
-workdir、DICOM、BIDS/NIfTI、design、状态和日志可能含受限数据或路径，不得纳入 Git。
-finalization 清除已知 sidecar 敏感字段和 `tmp_dcm2bids`，但不 deface T1，也不构成
-公开发布级匿名化。
-
-## 18. 单 session、延后设计及兼容模式
-
-### 18.1 延后设计
-
-无设计时省略 `--design-root`。预处理后执行：
+TR、SliceTiming、EffectiveEchoSpacing 和 PhaseEncodingDirection 从对应 BOLD sidecar
+读取。默认把 `SliceTiming / TR` 写入 fractional timing 文件；固定 timing 文件必须包含
+已审核的 `[0,1)` 数值。预处理保留全部 volumes，`drop_last_trs` 只在设计验证和 GLM
+输入阶段应用。
+
+`ses-01/run-01` 在 `epi_ready` 后生成 native one-volume registration，在 downsample
+后生成下采样 registration。其他 volume 预处理不依赖 registration，可以继续并行；
+surface 投影必须等待完整 registration。调度器优先处理该关键 run，随后按 session 时间
+顺序轮转并在 slot 释放时补充任务。
+
+默认情况下，普通 run 失败不会阻止互不依赖的 session/run；其下游依赖会标记为
+`blocked`，整体报告无效。`--fail-fast` 才会在首次失败后停止继续派发。最终产物会检查
+四维 volume 数、有限值、运动参数、slice timing、registration 和必要输出是否完整。
+
+## 7. 设计验证、表面投影、GLM 与 beta
+
+设计在预处理后补充时执行：
 
 ```bash
 fmri-agent attach-design \
   --batch <SUBJECT_WORKDIR>/batch.yaml \
   --design-root <DESIGN_ROOT>
-```
 
-命令逐 session 更新配置和 manifest；BIDS 已存在时写 events。缺失和冲突使命令非零，
-但已成功关联的 session 保留。随后让正式 BIDS QC 覆盖 events：
-
-```bash
 fmri-agent run-batch \
   --batch <SUBJECT_WORKDIR>/batch.yaml \
   --sessions all \
@@ -823,69 +324,191 @@ fmri-agent run-batch \
   --force bids_validate
 ```
 
-设计只属于 `validate_design` 及后续普通 stage signature。但冻结 preprocess plan 也包含
-config identity；后补设计可能使已有计划不再匹配，因此设计时点应在正式运行前确定。
+`attach-design` 会更新成功匹配的 session 配置，并在 BIDS 已存在时写入 events。缺失或
+冲突会使命令返回非零，但成功关联的 session 会保留。重新运行 BIDS Validator 后，
+`validate_design` 核对设计、功能 volume、trial 数和可选 condition IDs。
 
-### 18.2 Standalone 单 session
+冻结的预处理计划包含配置标识。需要后补设计时，应先完成当前预处理任务；关联设计后，
+不要再用已不匹配的旧计划继续滚动预处理。
+
+默认 `surface_first` 使用下采样 registration，把每个 run 的 BOLD 以 trilinear、
+projection fraction 0.5、cortex only 投影到左右 native surface，再转换到未平滑的
+`fsaverage5`。GLM 输入前不平滑；single-trial beta 拟合后才进行 4 mm FWHM 平滑。
+
+后续分析必须在以下两条路径中明确选择：
+
+| 项目 | 独立 session GLM | 统一 cross-session GLM |
+| --- | --- | --- |
+| 模型范围 | 每个 session 一个模型 | 所有选中 session 共用一个模型 |
+| 设计输入 | 各 session design | 独立审核的 global design |
+| 交叉验证 | 各模型自己的 GLMsingle 设置 | leave-one-session-out |
+| 模型输出 | 双半球共同选择 Type-D 或 Type-B | 只接受 Type-D |
+| 主要用途 | 分 session beta 和稳定全局 offset | 统一 trial、condition 和 session 汇总 |
+
+独立 session 路径执行：
 
 ```bash
-fmri-agent plan \
-  --data <RAW_DICOM_DIR> \
-  --workdir <SESSION_WORKDIR> \
+fmri-agent run-glm-sessions \
+  --batch <SUBJECT_WORKDIR>/batch.yaml \
   --subject sub-XX \
-  --session ses-01 \
-  --design <DESIGN.npy> \
-  --runs 01 02 \
-  --freesurfer-subject <FREESURFER_SUBJECT>
-fmri-agent validate --config <SESSION_WORKDIR>/pipeline.yaml --stage qc_report
-fmri-agent run --config <SESSION_WORKDIR>/pipeline.yaml \
-  --stage qc_report --run-id sub-XX-ses-01
+  --sessions 01,02,03
 ```
 
-只到 `preprocess_func` 可省略 design。standalone later session 必须显式配置共享 T1 和
-registration。需要 batch 全局 offset 时应使用 `run-glm-sessions`。
+命令从 `validate_design` 执行到 `qc_report`，自动核对冻结 batch 中的 runs。session 之间
+最多并行数默认取 `glm_session_workers: 2`；每个 session 内固定先 LH 后 RH。如果两侧
+都有 Type-D，则共同使用 Type-D；任一侧缺 Type-D 时，两侧都必须存在 Type-B 才能共同
+回退，否则失败。
 
-### 18.3 兼容模式
+统一 cross-session 路径先生成所有目标 session 的 surface BOLD：
 
-`glm.mode: volume_first` 先在 volume 拟合一次 GLMsingle，再将 beta 投影和平滑到
-surface。beta volume affine 取第一个 selected run，但 legacy surface-mask 生成固定使用
-该 session 的 `run-01/f_skip_stc_mc_fm_1vol.nii.gz`，因此需要存在该 run-01 产物。
-新规划默认 `surface_first`，两种模式不应无审核混用。
+```bash
+fmri-agent run-batch \
+  --batch <SUBJECT_WORKDIR>/batch.yaml \
+  --sessions 01,02,03 \
+  --from-stage validate_design \
+  --stage project_func_surface
 
-`run-batch --stage <stage>` 是逐 session 的兼容/通用入口；可用 `--sessions` 限定
-session，并用 `--from-stage` 截断前置 stage。`preprocess-existing` 只在已有 BIDS
-validation 和 DICOM/BIDS audit 均 valid 时运行配置中的预处理。历史结果
-比较使用 `verify-reference --config ... --reference-preproc-root ...`，只有 reference
-来源和协议可信时才有解释意义。
+fmri-agent run-glm-cross-session \
+  --batch <SUBJECT_WORKDIR>/batch.yaml \
+  --subject sub-XX \
+  --sessions 01,02,03 \
+  --global-design <GLOBAL_DESIGN.npy>
+```
 
-## 19. 新被试执行检查清单
+该模式至少需要两个 session，要求所有 session 的 surface、mask、stimdur 和 GLM 设置
+一致，并要求 global design 的 run metadata 与冻结 batch 精确一致。默认 `generic`
+profile 只验证数据对象中的 TR 为有限正数，当前不会与 BOLD sidecar 的 TR 自动交叉核对，
+因此必须人工确认。cross-session 模式固定先 LH 后 RH，只接受 Type-D。
+自定义 `--output-root` 必须位于 batch workdir 内。
 
-1. 保持 DICOM 只读，将同一 subject 的所有 session 放在共同父目录。
-2. 确认最早 session 唯一 T1、每 session 场图和全部 BOLD series。
-3. 审核 session designs；统一 GLM 还需独立审核 global design。
-4. 运行一次 `plan-batch`，检查 manifest 和各 `pipeline.yaml`。
-5. 核对身份、session/run、TR、slice timing、FreeSurfer、输出和资源。
-6. 运行 `confirm-batch`，再用 `run-preprocess-sessions --sessions all`。
-7. 检查 preprocess plan/report/telemetry，并对每个 session 生成人工 QC。
-8. 后补设计时 attach，并 force BIDS validation 覆盖 events。
-9. 选择独立 session 或统一 cross-session GLM，并记录分析范围。
-10. 检查 GLM、surface、beta shape、trial/condition metadata 和 offset。
-11. 归档配置、计划、环境、日志、状态、QC 和结果，不提交受限数据。
+独立 session 的 beta 先按 LH/RH 拼接 vertices，再按 run 过滤 trial，最后应用同一半球
+顺序的 surface mask，输出形状为 `(N_mask_vertices, N_retained_trials)`，并保存 session
+metadata 和可选 condition IDs。cross-session 路径同时输出 global/session beta、
+condition mean、condition/trial/run metadata、excluded trials 和 session offsets。已有
+输出与本次计算不一致时不会被静默接受。
 
-## 20. 已知限制
+`volume_first` 仍作为兼容模式：先在 volume 中拟合 GLMsingle，再把 beta 投影到
+surface。新规划默认 `surface_first`，两种模式不得在未审核的情况下混用。
 
-- T1 固定只在 `ses-01`，registration driver 固定 `ses-01/run-01`。
-- 自动关联要求 session design 的 run event 数一致，不能自动生成逐 run count 列表。
-- `events.tsv` 使用 `condition-NNNN`，不写 payload `condition_ids`。
-- 两种 single-session GLM 均固定 TR 1.5、stimdur 3.0、fsaverage5、4 mm、LH/RH 和
-  Type-D options。
-- `generic` cross-session GLM 不自动将 payload TR 与 BOLD sidecar 交叉核对。
-- actual-onsets profile 只分别核对 excluded condition 集合和 session/run 集合，不核对
-  逐行 condition-run 配对或 excluded onset。
-- 预处理只实现 Siemens phasediff、dummy scans 0 和 `j`/`j-` phase encoding。
-- global design 必须由仓库外生成并审核。
-- cross-session GLM 只接受 Type-D，无 Type-B fallback。
-- 自动 QC 不设科学 hard gate，也没有 reviewer pass/fail 数据模型。
-- 普通 stage 输出复用不是全内容 SHA-256。
-- 预处理冻结计划不能原地加入 sessions 或修改策略。
-- 当前只支持 local execution；resource admission 不是容器或调度器硬限制。
+## 8. 质量控制与人工验收
+
+程序化 QC 覆盖 BIDS、DICOM 映射、T1/场图、功能预处理、设计、surface 投影、GLM、
+beta 和最终输出。滚动预处理停在 `preprocess_func`，不会自动生成 HTML；应按 session
+从已有产物构建报告：
+
+```bash
+fmri-agent build-qc-report \
+  --config <SUBJECT_WORKDIR>/ses-01/pipeline.yaml
+```
+
+`--runs 01 02` 可以限制报告中的 runs。命令覆盖同一组 QC 报告，但不运行流水线阶段，
+也不更新 state。
+
+报告尽可能生成 T1 和组织 mask、FreeSurfer ribbon、场图、slice timing、motion、Power
+FD、voxel shift、BOLD-to-T1、重采样、DVARS、global signal、carpet、tSNR 和 surface
+tSNR。Power FD 使用 MCFLIRT 前三列旋转、后三列平移及 50 mm 头半径；0.5 mm 只是图中
+参考线，不是自动排除阈值。缺少某些 reportlet 输入会产生 warning，不会自动判定科学
+失败。
+
+`qc_summary.valid` 只表示纳入报告的执行任务均已完成。代码固定写入
+`visual_review_required: true` 和 `automatic_scientific_pass: null`，当前没有人工 QC
+强制科学验收门槛或自动数据排除模型。审核人员至少应检查：
+
+- BIDS 映射、volume 数、TR、slice timing、相位编码和场图 metadata。
+- T1 脑提取、WM/GM mask、FreeSurfer ribbon、magnitude mask 和场图覆盖。
+- 头动、畸变校正、EPI/T1 边界、registration、输出维度和 NaN/Inf。
+- surface 覆盖和 tSNR、GLM 输入/输出形状、双半球模型选择、beta trial 顺序、mask 和
+  condition metadata。
+
+审核人员、审核时间、通过/失败和备注应在研究记录中保存。只有存在来源可信且协议相同
+的历史结果时，才使用：
+
+```bash
+fmri-agent verify-reference \
+  --config <SESSION_WORKDIR>/pipeline.yaml \
+  --reference-preproc-root <READ_ONLY_REFERENCE_PREPROC_ROOT>
+```
+
+没有可信参考结果时，程序验证通过不能表述为“与历史结果逐字节一致”。
+
+## 9. 状态恢复、输出管理与数据安全
+
+每个 session 的 `state.sqlite` 保存 run/任务状态、阶段签名、输出路径及文件统计信息。
+普通阶段签名组合实现、上游链、相关配置、外部输入和工具链；输出复用主要检查路径、大小
+和 `mtime_ns`，不能宣称所有普通输出都经过内容 SHA-256。
+
+普通执行可使用：
+
+```bash
+fmri-agent status --config <pipeline.yaml> [--run-id <RUN_ID>]
+fmri-agent resume --config <pipeline.yaml> --stage <TARGET_STAGE> [--run-id <RUN_ID>]
+```
+
+不指定 `--from-stage` 时，执行器从 `discover` 开始检查并复用有效阶段。`--from-stage`
+是包含指定阶段的执行边界，不是“从该阶段之后”；`--force <stage>` 重建指定阶段，并使
+本次执行链中的后续阶段重新运行。force 只能用于已定位清楚的问题。
+
+滚动预处理首次运行会写入冻结的 `batch_preprocess_plan.json`。计划记录输入、任务 DAG、
+输出所有权、资源策略、实现和工具链标识；已有计划与当前输入或策略不一致时，在开始新
+处理前拒绝执行。回执无效或产物损坏时，旧文件会改名为 `.invalid-*` 后重建。`failed`
+任务只有在使用 `--retry-failed` 且 attempt 小于 `max_attempts` 时才会重试。
+
+两种 batch GLM 使用版本化计划。分析选择改变时会归档旧计划并写入新计划，但不会自动
+归档 cross-session 输出根；既有 `analysis_manifest.json` 与新分析标识不一致时，必须
+改用新的 `--output-root`，或先人工归档旧输出。
+
+主要输出结构为：
+
+```text
+<SUBJECT_WORKDIR>/
+├── batch.yaml
+├── batch_manifest.tsv
+├── batch_preprocess_plan.json
+├── batch_preprocess_report.json
+├── batch_glm_sessions*.json
+├── batch_glm_cross_session*.json
+├── logs/batch_preprocess_telemetry.jsonl
+├── preproc/<subject>/{reg_output,ses-XX/run-XX}
+├── glm_cross_session/<subject>/
+└── ses-XX/
+    ├── pipeline.yaml
+    ├── state.sqlite
+    └── bids/{...}, glm/{...}, surface/{...}, masked_betas/{...}, logs/{...}, qc/{...}
+```
+
+应归档确认后的配置、清单、计划、解析后配置、实际软件版本、命令日志、状态、QC、
+beta 和 metadata。workdir、DICOM、NIfTI、设计数组、状态库和日志可能包含受限数据或
+原始路径，不得提交到 Git。BIDS metadata 整理只清除已知 sidecar 字段和临时转换目录，
+不会对 T1 去面部，也不构成公开发布所需的完整匿名化；对外共享前必须在独立副本上执行
+机构批准的去标识流程，并重新验证。
+
+## 10. 执行检查清单与已知限制
+
+新被试应按以下顺序处理：
+
+1. 保持 DICOM 只读，将同一被试的全部 session 放入共同父目录。
+2. 准备 session design；如需统一 GLM，另行生成并审核 global design。
+3. 运行一次 `plan-batch`，核对 session 顺序、T1、场图、runs、设计和资源配置。
+4. 执行 `confirm-batch`，保留审核人员和审核记录。
+5. 使用 `run-preprocess-sessions --sessions all` 完成转换、anatomy 和功能预处理。
+6. 为每个 session 生成并人工审核预处理 QC。
+7. 设计后补时执行 `attach-design`，再重新运行 BIDS Validator 和设计验证。
+8. 明确选择独立 session 或统一 cross-session GLM，不混用两类模型输出。
+9. 核对 surface、GLM、beta、trial/condition metadata 和 stimulus offsets。
+10. 归档配置、计划、环境、日志、状态、QC 和结果，不提交受限数据。
+
+解释结果时必须考虑以下当前限制：
+
+- T1 固定只在 `ses-01`，registration driver 固定为 `ses-01/run-01`。
+- 自动关联 session design 要求各 run 事件数一致；逐 run 动态数量需要人工审核配置。
+- `events.tsv` 不写数据对象中的真实 `condition_ids`。
+- `surface_first` 固定使用 TR 1.5 秒的 single-session 输入检查、stimdur 3.0 秒、
+  `fsaverage5`、4 mm、LH/RH 和完整 Type-D options。
+- `generic` cross-session GLM 不自动把 global design TR 与 BOLD sidecar TR 交叉核对。
+- cross-session GLM 只接受 Type-D，没有 Type-B 回退。
+- global design 必须在仓库外生成并由研究人员审核。
+- 预处理只支持 Siemens phasediff、`dummy_scans: 0` 和 `j`/`j-` 相位编码。
+- 自动 QC 没有强制科学验收门槛，也不保存结构化的人工通过/失败状态。
+- 普通阶段复用不是所有输出的全内容哈希；冻结预处理计划不能原地增加 session 或修改
+  资源策略。
+- 当前执行器只支持本地运行，资源准入不是容器或调度系统的硬隔离。
