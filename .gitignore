@@ -3,6 +3,7 @@
 /workdirs/
 /pipeline_runs/
 /configs
+/.codex-tmp/
 
 # Local implementation planning notes superseded by the public protocol
 /AUTOMATION_REFACTOR_PLAN.md
