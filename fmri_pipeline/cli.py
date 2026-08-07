@@ -1145,7 +1145,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_batch.add_argument("--runs", nargs="+")
     plan_batch.add_argument("--dataset-id")
     plan_batch.add_argument("--author", action="append", default=[])
-    plan_batch.add_argument("--freesurfer-subject")
+    plan_batch.add_argument("--freesurfer-subject", required=True)
     plan_batch.add_argument(
         "--anatomy-session",
         help="fixed acquisition protocol requires ses-01 when specified",

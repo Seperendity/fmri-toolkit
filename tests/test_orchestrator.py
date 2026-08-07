@@ -609,6 +609,8 @@ def test_cli_exposes_batch_and_pending_design_workflow():
             "work",
             "--subject",
             "sub-05",
+            "--freesurfer-subject",
+            "sub05_recon",
             "--slice-timing-file",
             "tcustom_epi.txt",
         ]
@@ -640,6 +642,7 @@ def test_cli_exposes_batch_and_pending_design_workflow():
     assert plan.design is None
     assert plan.slice_timing_file == "tcustom_epi.txt"
     assert batch.design_root is None and batch.runs is None
+    assert batch.freesurfer_subject == "sub05_recon"
     assert batch.slice_timing_file == "tcustom_epi.txt"
     assert confirm.handler.__name__ == "_confirm_batch"
     assert attach.handler.__name__ == "_attach_design"
@@ -648,6 +651,22 @@ def test_cli_exposes_batch_and_pending_design_workflow():
     assert batch_run.stage == "preprocess_func"
     assert batch_run.force == "bids_validate"
     assert validate.stage == "preprocess_func"
+
+
+def test_plan_batch_requires_freesurfer_subject():
+    parser = build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(
+            [
+                "plan-batch",
+                "--data-root",
+                "raw",
+                "--workdir",
+                "work",
+                "--subject",
+                "sub-05",
+            ]
+        )
 
 
 def test_stage_context_rebuild_and_force_enable_overwrite(tmp_path: Path):

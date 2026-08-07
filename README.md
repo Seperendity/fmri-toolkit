@@ -2,6 +2,8 @@
 
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
+[![FreeSurfer](https://img.shields.io/badge/FreeSurfer-6.0.0-green.svg)](https://surfer.nmr.mgh.harvard.edu/)
+[![FSL](https://img.shields.io/badge/FSL-6.0.5-orange.svg)](https://fsl.fmrib.ox.ac.uk/fsl/)
 
 面向多 session 视觉任务 fMRI 的配置驱动处理工具。从 DICOM 和人工审核后的设计开始，
 统一管理 BIDS 转换、共享解剖处理、跨 session run 调度、surface GLM、single-trial
@@ -48,7 +50,7 @@ fmri-agent --help
 ```
 
 完整流程还需要 dcm2niix、dcm2bids、BIDS Validator、FSL 和 FreeSurfer；当前已验证的
-影像处理环境使用 **FSL 6.0.5** 和 **FreeSurfer 6.0.0**（代码不强制锁定这两个版本）。
+影像处理环境使用 **FSL 6.0.5** 和 **FreeSurfer 6.0.0**。
 精确的运行时约束、环境变量、版本记录和工具路径规则见
 [运行环境、配置与资源管理](STANDARD_PROCESSING_PROTOCOL.md#4-运行环境配置与资源管理)。
 
@@ -71,8 +73,23 @@ fmri-agent plan-batch \
   --anatomy-session ses-01
 ```
 
-该命令只发现数据、推导参数并生成 `batch.yaml`、`batch_manifest.tsv` 和各 session 的
-`pipeline.yaml`，不执行影像处理。
+`plan-batch` 必须提供 `--data-root`、`--workdir`、`--subject` 和
+`--freesurfer-subject`，分别表示同一被试全部采集 session 的共同父目录、该被试的处理
+输出目录、BIDS 被试标签和 `SUBJECTS_DIR` 下的 FreeSurfer 重建目录名（例如
+`sub04_recon`）。当前默认配置使用已有 FreeSurfer 重建；执行器在启动任务前会检查这个
+映射，并在后续配准和表面投影中使用它，因此不能省略。`--dataset-id` 和可重复使用的
+`--author` 用于 BIDS 数据集元数据；其余参数按数据与实验设计需要提供，详见协议。
+
+该命令只发现数据、推导参数并生成计划，不执行影像处理：
+
+- `batch.yaml`：后续所有 batch 命令的被试级入口和调度依据。`confirm-batch`、
+  `run-preprocess-sessions` 及后续 batch GLM 命令通过 `--batch` 读取它，以确定按采集
+  时间排列的 session、共享 anatomy 依赖、各 session 的 `pipeline.yaml` 路径、batch
+  资源设置和审核状态。
+- `batch_manifest.tsv`：上述 session 映射的表格版清单，便于人工核对采集时间、run、T1、
+  design 和配置路径。
+- `ses-XX/pipeline.yaml`：单个 session 的完整可执行配置，固化输入、输出、DICOM 映射、
+  预处理、FreeSurfer、GLM、资源和参数审核状态；后续命令实际按这些配置运行。
 
 ### 2. 审核并确认
 
@@ -90,11 +107,21 @@ fmri-agent confirm-batch \
 ```bash
 fmri-agent run-preprocess-sessions \
   --batch <SUBJECT_WORKDIR>/batch.yaml \
-  --sessions all
+  --sessions 01,02,03
 ```
 
-队列在同一 subject 的全部 session 中滚动调度 runs，并让 `ses-01/run-01` 优先准备
-共享 registration。资源默认值、覆盖参数和恢复规则见协议。
+`--sessions` 接受逗号分隔的 session 编号，例如 `01,03,05`；使用 `all` 或省略该
+参数时处理 batch 中的全部 session。如果只选择后续 session，队列会自动加入
+`ses-01` 作为依赖，但只运行其 `run-01` 来准备共享 anatomy 和 registration，不会把
+`ses-01` 的其他 run 当作本次请求处理。首次运行选择的 session 会写入冻结的
+`batch_preprocess_plan.json`；中断后恢复应使用相同的选择和资源设置。
+
+该命令是完整的 multi-session 影像预处理入口：它自动执行或恢复 BIDS 转换与验证、
+共享 anatomy、FreeSurfer 检查、各 session 场图处理，以及选中 BOLD runs 的功能像
+预处理，终点为 `preprocess_func`。命令成功后，所选 session 的 fMRI 影像预处理即完成。
+
+执行中断时直接重跑同一条 `run-preprocess-sessions` 命令即可复用已完成任务。资源默认值、覆盖参数和
+更详细的恢复规则见协议。
 
 ### 4. 查看预处理 QC
 
@@ -109,8 +136,6 @@ fmri-agent build-qc-report \
 人工审核；其余 session 使用对应配置重复执行。
 
 ### 5. 选择 GLM 范围
-
-两条路径是不同分析，不应把输出混作同一模型。
 
 独立 session 模型：每个 session 分别拟合，batch 前缀仅用于稳定 stimulus offset。
 
