@@ -2176,8 +2176,8 @@ def volume_to_surface(ctx: StageContext) -> List[Path]:
     reference_image = nib.load(str(reference))
     betas = np.asarray(payload["betasmd"])
     nonfinite_beta_voxels = int((~np.isfinite(betas).all(axis=-1)).sum())
-    # Preserve glm_beta/v2fs.py's relative layout. The configured surface_dir
-    # replaces only the old results root.
+    # Preserve the historical volume-to-surface workflow's relative layout.
+    # The configured surface_dir replaces only the old results root.
     glm_name = (
         "betas_fithrf_GLMdenoise_RR"
         if glm_file.name == "TYPED_FITHRF_GLMDENOISE_RR.npy"
@@ -2464,10 +2464,10 @@ def mask_betas(ctx: StageContext) -> List[Path]:
                 )
             retained_condition_ids = condition_ids[condition_columns][keep]
 
-    # save_beta_from_fs5.py filters trial columns first, then vertex rows.  The
+    # The historical workflow filters trial columns first, then vertex rows.  The
     # order also preserves its C-contiguous .npy byte representation.
     masked = data[:, keep][mask, :]
-    # Preserve save_beta_from_fs5.py's data_type='full' hierarchy and names.
+    # Preserve the historical workflow's data_type='full' hierarchy and names.
     output = Path(ctx.outputs["masked_beta_dir"]) / "full" / ctx.subject / space
     output.mkdir(parents=True, exist_ok=True)
     beta_path = output / f"session{session_label}_betas.npy"

@@ -7,7 +7,7 @@ import nibabel as nib
 import numpy as np
 import pytest
 
-from glm_beta.glmsingle_cross_session_runner import (
+from fmri_pipeline.glm.cross_session_runner import (
     CrossSessionOutputLockError,
 )
 from fmri_pipeline.cli import (

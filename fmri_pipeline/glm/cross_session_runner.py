@@ -17,7 +17,7 @@ from nibabel.filebasedimages import ImageFileError
 
 from fmri_pipeline.commands import CommandRunner
 from fmri_pipeline.runtime import SubjectWorkdirLock
-from glm_beta.glmsingle_cross_session import (
+from .cross_session import (
     EXPERIMENT_PROFILES,
     EXPECTED_MASKED_VERTICES,
     GENERIC_PROFILE,

@@ -5,9 +5,9 @@ import nibabel as nib
 import numpy as np
 import pytest
 
-import glm_beta.glmsingle_cross_session as cross_session
+import fmri_pipeline.glm.cross_session as cross_session
 from fmri_pipeline.runtime import SubjectWorkdirLock
-from glm_beta.glmsingle_cross_session import (
+from fmri_pipeline.glm.cross_session import (
     SUB04_20260723_PROFILE,
     SUB04_20260723_ACTUAL_ONSETS_PROFILE,
     ExperimentError,
@@ -16,7 +16,7 @@ from glm_beta.glmsingle_cross_session import (
     load_experiment_design,
     validate_surface_inputs,
 )
-from glm_beta.glmsingle_cross_session_runner import (
+from fmri_pipeline.glm.cross_session_runner import (
     _initialize_manifest,
     _output_identity,
     _output_lock_path,

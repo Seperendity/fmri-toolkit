@@ -424,7 +424,7 @@ class PipelineConfig:
         if drop_inactive:
             raise ConfigError(
                 "glm.design.drop_inactive_conditions must be false to match "
-                "glm_beta/glmsingle_session.py"
+                "the validated single-session GLMsingle workflow"
             )
 
         options = self.data["glm"]["options"]

@@ -11,14 +11,14 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import List, Optional
 
-from glm_beta.glmsingle_cross_session import (
+from .glm.cross_session import (
     EXPERIMENT_PROFILES,
     GENERIC_PROFILE,
     experiment_summary,
     load_experiment_design,
     validate_surface_inputs,
 )
-from glm_beta.glmsingle_cross_session_runner import (
+from .glm.cross_session_runner import (
     CrossSessionOutputLockError,
     run_experiment as run_cross_session_experiment,
     validate_mask_inputs,
