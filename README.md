@@ -1,68 +1,93 @@
 # fMRI Toolkit
 
+<p align="right">
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+</p>
+
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 [![FreeSurfer](https://img.shields.io/badge/FreeSurfer-6.0.0-green.svg)](https://surfer.nmr.mgh.harvard.edu/)
 [![FSL](https://img.shields.io/badge/FSL-6.0.5-orange.svg)](https://fsl.fmrib.ox.ac.uk/fsl/)
 
-面向多 session 视觉任务 fMRI 的配置驱动处理工具。从 DICOM 和人工审核后的设计开始，
-统一管理 BIDS 转换、共享解剖处理、跨 session run 调度、surface GLM、single-trial
-beta 和 QC；通过冻结计划、状态库、输入输出记录和结构化日志提供断点恢复与可追溯性。
+This toolkit provides a highly configurable fMRI data processing framework
+designed specifically for multi-session visual tasks. It delivers an end-to-end
+automated workflow that takes raw DICOM data and validated design matrices as
+inputs, seamlessly integrating BIDS conversion, anatomical preprocessing,
+cross-session scheduling, surface GLMs, single-trial activation estimation, and
+pipeline-wide quality control. To meet the challenges of large-scale
+neuroimaging computation, the framework incorporates frozen plans, state
+management, I/O records, and structured logging. These capabilities make the
+system highly robust and enable reliable resumability and end-to-end data
+provenance.
 
-> 当前版本为研究软件。命令成功和程序化验证通过不等于科学质量审核通过；配准、运动、
-> 设计矩阵、surface 和 beta 仍需人工检查。
+> This is research software. A successful command or automated check does not
+> constitute scientific quality approval. Registration, motion, design matrices,
+> surfaces, and betas still require manual review.
 
-当前包元数据为 **0.1.0 Alpha**，尚未创建正式版本标签。CI、真实数据验收和发布操作的
-边界与必需证据见 [发布检查清单](RELEASE_CHECKLIST.md)。
+The current package metadata is **0.1.0 Alpha**, and no formal release tag has
+been created. See the [release checklist](RELEASE_CHECKLIST.md) for the boundaries
+between CI, real-data acceptance, and publishing, together with the required
+evidence.
 
-## 核心优势
+## Core Capabilities
 
-- **配置驱动**：数据选择、科学参数、资源和输出路径集中保存在可审核配置中。
-- **多 session 编排**：按采集时间排序 session，共享 T1、FreeSurfer 和 registration。
-- **动态 run 队列**：在 subject 范围内滚动补充任务，并分别约束重型计算、I/O 和内存。
-- **两种 GLM 范围**：支持独立 session 模型和统一 cross-session Type-D 模型。
-- **可恢复执行**：状态、冻结或版本化计划、任务回执和输出检查共同控制复用。
-- **分阶段 QC**：覆盖 BIDS、预处理、设计、surface、GLM 和 beta，同时明确人工审核边界。
-- **可追溯输出**：保留 resolved config、命令、版本指纹、报告和 trial/condition metadata。
+- **Configuration driven:** Keep data selection, scientific parameters, resources,
+  and output paths in reviewable configuration files.
+- **Multi-session orchestration:** Order sessions by acquisition time and share T1,
+  FreeSurfer, and registration work.
+- **Dynamic run queue:** Refill work across a subject while independently limiting
+  heavy computation, I/O, and memory.
+- **Two GLM scopes:** Fit independent session models or one unified cross-session
+  Type-D model.
+- **Resumable execution:** Control reuse through state, frozen or versioned plans,
+  task receipts, and output validation.
+- **Stage-specific QC:** Cover BIDS, preprocessing, design, surfaces, GLMs, and
+  betas while keeping manual review boundaries explicit.
+- **Traceable outputs:** Retain resolved configurations, commands, version
+  fingerprints, reports, and trial/condition metadata.
 
-## 核心处理流程
+## Processing Flow
 
 ```text
 DICOM sessions
-  -> 发现、配置、人工确认
-  -> BIDS 转换、正式验证与 DICOM/BIDS 审计
-  -> ses-01 T1 + 每 session 场图 + FreeSurfer
-  -> subject 级滚动队列：epi_ready -> applywarp -> downsample
-  -> 预处理视觉 QC
-  -> 设计、run 与 TR 校验
-  -> 未平滑 BOLD 投影到 LH/RH fsaverage5
-       |-> 独立 session GLM -> LH/RH 独立拟合并共同选择模型类型 -> 4 mm beta 平滑 -> masked beta + QC
-       `-> 统一 cross-session Type-D GLM -> 4 mm beta 平滑 -> global/session beta
+  -> discovery, configuration, and manual confirmation
+  -> BIDS conversion, formal validation, and DICOM/BIDS audit
+  -> ses-01 T1 + per-session field maps + FreeSurfer
+  -> subject-level rolling queue: epi_ready -> applywarp -> downsample
+  -> visual preprocessing QC
+  -> design, run, and TR validation
+  -> unsmoothed BOLD projection to LH/RH fsaverage5
+       |-> independent session GLM -> separate LH/RH fits with joint model-type selection -> 4 mm beta smoothing -> masked beta + QC
+       `-> unified cross-session Type-D GLM -> 4 mm beta smoothing -> global/session beta
 ```
 
-公共 stage DAG、队列内部 phase、依赖和两种 GLM 的差异见
-[标准处理协议](STANDARD_PROCESSING_PROTOCOL.md)。
+See the [standard processing protocol](STANDARD_PROCESSING_PROTOCOL.md) for the
+public stage DAG, internal queue phases, dependencies, and differences between
+the two GLM scopes.
 
-## 安装
+## Installation
 
-建议使用独立 Python 环境：
+Use an isolated Python environment:
 
 ```bash
 python -m pip install -e '.[glm]'
 fmri-agent --help
 ```
 
-完整流程还需要 dcm2niix、dcm2bids、BIDS Validator、FSL 和 FreeSurfer；当前已验证的
-影像处理环境使用 **FSL 6.0.5** 和 **FreeSurfer 6.0.0**。
-精确的运行时约束、环境变量、版本记录和工具路径规则见
-[运行环境、配置与资源管理](STANDARD_PROCESSING_PROTOCOL.md#4-运行环境配置与资源管理)。
+The complete workflow also requires dcm2niix, dcm2bids, BIDS Validator, FSL, and
+FreeSurfer. The currently validated imaging environment uses **FSL 6.0.5** and
+**FreeSurfer 6.0.0**. See
+[Runtime Environment, Configuration, and Resource Management](STANDARD_PROCESSING_PROTOCOL.md#4-运行环境配置与资源管理)
+for exact runtime constraints, environment variables, version-recording
+requirements, and executable path rules.
 
-## 快速开始
+## Quick Start
 
-下面是设计矩阵已经准备好时的推荐 multi-session 路径。尖括号内容需替换为实际值；
-输入布局、设计命名和延后关联设计见协议。
+The following is the recommended multi-session path when design matrices are
+already available. Replace angle-bracketed placeholders with real values. See
+the protocol for input layouts, design naming, and deferred design attachment.
 
-### 1. 规划 batch
+### 1. Plan a Batch
 
 ```bash
 fmri-agent plan-batch \
@@ -76,28 +101,36 @@ fmri-agent plan-batch \
   --anatomy-session ses-01
 ```
 
-`plan-batch` 必须提供 `--data-root`、`--workdir`、`--subject` 和
-`--freesurfer-subject`，分别表示同一被试全部采集 session 的共同父目录、该被试的处理
-输出目录、BIDS 被试标签和 `SUBJECTS_DIR` 下的 FreeSurfer 重建目录名（例如
-`sub04_recon`）。当前默认配置使用已有 FreeSurfer 重建；执行器在启动任务前会检查这个
-映射，并在后续配准和表面投影中使用它，因此不能省略。`--dataset-id` 和可重复使用的
-`--author` 用于 BIDS 数据集元数据；其余参数按数据与实验设计需要提供，详见协议。
+`plan-batch` requires `--data-root`, `--workdir`, `--subject`, and
+`--freesurfer-subject`. These identify the common parent directory for all
+acquisition sessions from one participant, that participant's processing output
+directory, the BIDS subject label, and the FreeSurfer reconstruction directory
+under `SUBJECTS_DIR` (for example, `sub04_recon`). The default configuration
+uses an existing FreeSurfer reconstruction. The executor validates this mapping
+before starting tasks and uses it for later registration and surface projection,
+so it cannot be omitted. `--dataset-id` and a reusable `--author` populate BIDS
+dataset metadata. Supply other parameters as required by the data and experiment;
+see the protocol for details.
 
-该命令只发现数据、推导参数并生成计划，不执行影像处理：
+This command discovers data, derives parameters, and creates plans. It does not
+run image processing:
 
-- `batch.yaml`：后续所有 batch 命令的被试级入口和调度依据。`confirm-batch`、
-  `run-preprocess-sessions` 及后续 batch GLM 命令通过 `--batch` 读取它，以确定按采集
-  时间排列的 session、共享 anatomy 依赖、各 session 的 `pipeline.yaml` 路径、batch
-  资源设置和审核状态。
-- `batch_manifest.tsv`：上述 session 映射的表格版清单，便于人工核对采集时间、run、T1、
-  design 和配置路径。
-- `ses-XX/pipeline.yaml`：单个 session 的完整可执行配置，固化输入、输出、DICOM 映射、
-  预处理、FreeSurfer、GLM、资源和参数审核状态；后续命令实际按这些配置运行。
+- `batch.yaml`: The subject-level entry point and scheduling source for all later
+  batch commands. `confirm-batch`, `run-preprocess-sessions`, and the batch GLM
+  commands read it through `--batch` to determine chronological sessions, shared
+  anatomy dependencies, each session's `pipeline.yaml`, batch resource settings,
+  and review status.
+- `batch_manifest.tsv`: A tabular view of the session mapping for manually
+  reviewing acquisition times, runs, T1 data, designs, and configuration paths.
+- `ses-XX/pipeline.yaml`: The complete executable configuration for one session.
+  It freezes inputs, outputs, DICOM mappings, preprocessing, FreeSurfer, GLM,
+  resources, and parameter review state. Later commands execute against these
+  configurations.
 
-### 2. 审核并确认
+### 2. Review and Confirm
 
-检查 session 顺序、subject 身份、T1、场图、run 映射、设计、FreeSurfer 映射和资源
-配置，然后记录 reviewer：
+Review session order, subject identity, T1 data, field maps, run mappings,
+designs, FreeSurfer mappings, and resource settings, then record the reviewer:
 
 ```bash
 fmri-agent confirm-batch \
@@ -105,7 +138,7 @@ fmri-agent confirm-batch \
   --reviewer <REVIEWER>
 ```
 
-### 3. 运行跨 session 预处理队列
+### 3. Run the Cross-Session Preprocessing Queue
 
 ```bash
 fmri-agent run-preprocess-sessions \
@@ -113,34 +146,42 @@ fmri-agent run-preprocess-sessions \
   --sessions 01,02,03
 ```
 
-`--sessions` 接受逗号分隔的 session 编号，例如 `01,03,05`；使用 `all` 或省略该
-参数时处理 batch 中的全部 session。如果只选择后续 session，队列会自动加入
-`ses-01` 作为依赖，但只运行其 `run-01` 来准备共享 anatomy 和 registration，不会把
-`ses-01` 的其他 run 当作本次请求处理。首次运行选择的 session 会写入冻结的
-`batch_preprocess_plan.json`；中断后恢复应使用相同的选择和资源设置。
+`--sessions` accepts comma-separated session numbers such as `01,03,05`. Use
+`all`, or omit the option, to process every session in the batch. When only
+later sessions are selected, the queue automatically adds `ses-01` as a
+dependency but runs only its `run-01` to prepare shared anatomy and registration;
+other `ses-01` runs are not treated as requested work. The first execution
+writes the selected sessions to a frozen `batch_preprocess_plan.json`. Resume an
+interrupted run with the same selection and resource settings.
 
-该命令是完整的 multi-session 影像预处理入口：它自动执行或恢复 BIDS 转换与验证、
-共享 anatomy、FreeSurfer 检查、各 session 场图处理，以及选中 BOLD runs 的功能像
-预处理，终点为 `preprocess_func`。命令成功后，所选 session 的 fMRI 影像预处理即完成。
+This command is the complete multi-session image preprocessing entry point. It
+runs or resumes BIDS conversion and validation, shared anatomy, FreeSurfer
+checks, per-session field-map processing, and functional preprocessing for the
+selected BOLD runs, ending at `preprocess_func`. When the command succeeds, fMRI
+image preprocessing is complete for the selected sessions.
 
-执行中断时直接重跑同一条 `run-preprocess-sessions` 命令即可复用已完成任务。资源默认值、覆盖参数和
-更详细的恢复规则见协议。
+After an interruption, rerun the same `run-preprocess-sessions` command to reuse
+completed tasks. See the protocol for resource defaults, overrides, and detailed
+recovery rules.
 
-### 4. 查看预处理 QC
+### 4. Review Preprocessing QC
 
-对每个待审核 session 从已有输出生成自包含 HTML，例如：
+Generate a self-contained HTML report from existing outputs for each session
+under review:
 
 ```bash
 fmri-agent build-qc-report \
   --config <SUBJECT_WORKDIR>/ses-01/pipeline.yaml
 ```
 
-打开 `<SUBJECT_WORKDIR>/ses-01/qc/qc_report.html`，完成运动、畸变、配准、时序和覆盖的
-人工审核；其余 session 使用对应配置重复执行。
+Open `<SUBJECT_WORKDIR>/ses-01/qc/qc_report.html` and manually review motion,
+distortion, registration, temporal behavior, and coverage. Repeat with the
+corresponding configuration for each remaining session.
 
-### 5. 选择 GLM 范围
+### 5. Choose the GLM Scope
 
-独立 session 模型：每个 session 分别拟合，batch 前缀仅用于稳定 stimulus offset。
+Independent session models fit each session separately. The batch prefix is used
+only to keep stimulus offsets stable.
 
 ```bash
 fmri-agent run-glm-sessions \
@@ -149,8 +190,8 @@ fmri-agent run-glm-sessions \
   --sessions 01,02,03
 ```
 
-统一 cross-session 模型：先为全部目标 session 生成 surface BOLD，再使用已审核的
-global design 拟合一个严格 Type-D 模型。
+A unified cross-session model first prepares surface BOLD for every target
+session, then fits one strict Type-D model using a reviewed global design.
 
 ```bash
 fmri-agent run-batch \
@@ -166,49 +207,52 @@ fmri-agent run-glm-cross-session \
   --global-design <GLOBAL_DESIGN.npy>
 ```
 
-global design payload、profile、Type-D 限制和 cross-session 输出契约见协议。
+See the protocol for the global design payload, profile, Type-D restrictions,
+and cross-session output contract.
 
-## 输出概览
+## Output Overview
 
-| 类别 | 主要内容 |
+| Category | Primary contents |
 |---|---|
-| 规划与审计 | batch/session 配置、manifest、冻结或版本化计划、resolved config |
-| BIDS | 转换后的 session 数据、events 和 validator/audit 报告 |
-| 预处理 | 共享 anatomy/registration、逐 run NIfTI、phase 回执和调度遥测 |
-| Surface 与 GLM | LH/RH functional surface、GLMsingle 模型、平滑前后 beta |
-| Beta 与 metadata | session beta、global beta、condition 汇总、trial 和 offset metadata |
-| QC 与状态 | SQLite 状态、命令 JSONL、结构化 QC、自包含 HTML 和 batch 报告 |
+| Planning and audit | Batch/session configurations, manifest, frozen or versioned plans, resolved configuration |
+| BIDS | Converted session data, events, and validator/audit reports |
+| Preprocessing | Shared anatomy/registration, per-run NIfTI, phase receipts, and scheduling telemetry |
+| Surface and GLM | LH/RH functional surfaces, GLMsingle models, and betas before and after smoothing |
+| Beta and metadata | Session betas, global betas, condition summaries, trial metadata, and offset metadata |
+| QC and state | SQLite state, command JSONL, structured QC, self-contained HTML, and batch reports |
 
-输出只会在对应模式执行后出现；完整目录、文件名、shape 和语义见
-[状态恢复、输出管理与数据安全](STANDARD_PROCESSING_PROTOCOL.md#9-状态恢复输出管理与数据安全)。
+Outputs appear only after their corresponding mode has run. See
+[State Recovery, Output Management, and Data Security](STANDARD_PROCESSING_PROTOCOL.md#9-状态恢复输出管理与数据安全)
+for complete directories, filenames, shapes, and semantics.
 
-## 文档入口
+## Documentation
 
-[STANDARD_PROCESSING_PROTOCOL.md](STANDARD_PROCESSING_PROTOCOL.md) 是详细且可执行的
-规范，统一维护以下内容：
+[STANDARD_PROCESSING_PROTOCOL.md](STANDARD_PROCESSING_PROTOCOL.md) is the detailed,
+executable specification and the source of truth for:
 
-- 数据、采集协议、输入命名和配置字段。
-- stage、队列、资源、共享 registration 和失败行为。
-- session/global design、trial、condition ID 和 offset。
-- surface、两种 GLM、fallback、beta、mask 和 metadata。
-- QC、人工审核、状态、fingerprint、恢复、输出和已知限制。
+- Data, acquisition protocols, input naming, and configuration fields.
+- Stages, queues, resources, shared registration, and failure behavior.
+- Session/global designs, trials, condition IDs, and offsets.
+- Surfaces, both GLM scopes, fallback behavior, betas, masks, and metadata.
+- QC, manual review, state, fingerprints, recovery, outputs, and known limitations.
 
-其他发布和实现文档：
+Additional release and implementation documents:
 
-- [CHANGELOG](CHANGELOG.md)：当前候选相对旧版仓库的重要变化。
-- [RELEASE_CHECKLIST](RELEASE_CHECKLIST.md)：代码门禁、科学验证、隐私和发布步骤。
-- [Cross-session dynamic queue implementation notes](docs/development/cross-session-dynamic-queue.md)：
-  队列架构、确认过的决策、测试矩阵和仍待完成的 benchmark。
+- [CHANGELOG](CHANGELOG.md): User-facing changes in the current candidate.
+- [RELEASE_CHECKLIST](RELEASE_CHECKLIST.md): Code gates, scientific validation,
+  privacy review, and publishing steps.
+- [Cross-session dynamic queue implementation notes](docs/development/cross-session-dynamic-queue.md):
+  Queue architecture, confirmed decisions, test matrix, and outstanding benchmarks.
 
-查看当前 CLI 参数：
+Inspect the current CLI:
 
 ```bash
 fmri-agent <COMMAND> --help
 ```
 
-## 开发与问题报告
+## Development and Issue Reports
 
-安装开发依赖并运行测试：
+Install development dependencies and run the checks:
 
 ```bash
 python -m pip install -e '.[glm,dev]'
@@ -216,14 +260,16 @@ python -m ruff check .
 python -m pytest
 ```
 
-GitHub Actions 对 `main`、`dev`、相关 pull request 和 `v*` 标签运行相同的基础门禁，并
-额外验证 Python 3.9/3.12/3.14、sdist/wheel、Twine metadata 和安装后的 CLI。
-`main` 要求汇总检查 `Release gate` 成功；完整发布仍必须执行
-[发布检查清单](RELEASE_CHECKLIST.md)。
+GitHub Actions runs the same baseline gates for `main`, `dev`, relevant pull
+requests, and `v*` tags. It additionally verifies Python 3.9/3.12/3.14,
+sdist/wheel builds, Twine metadata, and the installed CLI. The protected `main`
+branch requires the aggregate `Release gate` check to succeed. A complete
+release must still follow the [release checklist](RELEASE_CHECKLIST.md).
 
-提交问题时请提供去标识化后的配置、实际工具版本、run ID、相关 QC JSON 和最后一条
-命令日志。不要上传 DICOM、NIfTI、设计数组、受限路径或其他参与者数据。
+When reporting an issue, include a de-identified configuration, actual tool
+versions, the run ID, relevant QC JSON, and the final command log entry. Do not
+upload DICOM, NIfTI, design arrays, restricted paths, or other participant data.
 
-## 许可证
+## License
 
-本项目采用 [MIT License](LICENSE)。
+This project is licensed under the [MIT License](LICENSE).
