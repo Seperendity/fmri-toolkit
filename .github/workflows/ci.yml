@@ -114,7 +114,7 @@ jobs:
           "$RUNNER_TEMP/fmri-wheel-smoke/bin/fmri-agent" --help
 
       - name: Upload distributions
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: python-distributions
           path: dist/*
