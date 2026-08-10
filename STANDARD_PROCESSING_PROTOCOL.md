@@ -161,6 +161,10 @@ FSL 和 FreeSurfer。代码要求 BIDS Validator 1.15.0：优先使用匹配版�
 版本，也不锁定 dcm2niix 或 dcm2bids 的版本。正式处理必须记录实际可执行文件和软件
 版本；其他版本能够运行不代表结果与已验证环境等价。
 
+仓库 CI 验证 Python 单元测试、包构建和安装入口，不安装或运行 DICOM、FSL、FreeSurfer
+与真实 GLMsingle 工具链。软件版本发布前还必须按
+[发布检查清单](RELEASE_CHECKLIST.md) 保存真实数据验证、人工 QC 和数值等价性证据。
+
 规划器读取并固化以下工具路径：
 
 ```text
@@ -512,3 +516,6 @@ beta 和 metadata。workdir、DICOM、NIfTI、设计数组、状态库和日志�
 - 普通阶段复用不是所有输出的全内容哈希；冻结预处理计划不能原地增加 session 或修改
   资源策略。
 - 当前执行器只支持本地运行，资源准入不是容器或调度系统的硬隔离。
+
+这些限制属于发布说明的一部分；任何版本候选都必须在
+[发布检查清单](RELEASE_CHECKLIST.md) 中记录接受、缓解或修复结论。

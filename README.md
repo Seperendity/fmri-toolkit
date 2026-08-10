@@ -12,6 +12,9 @@ beta 和 QC；通过冻结计划、状态库、输入输出记录和结构化日
 > 当前版本为研究软件。命令成功和程序化验证通过不等于科学质量审核通过；配准、运动、
 > 设计矩阵、surface 和 beta 仍需人工检查。
 
+当前包元数据为 **0.1.0 Alpha**，尚未创建正式版本标签。CI、真实数据验收和发布操作的
+边界与必需证据见 [发布检查清单](RELEASE_CHECKLIST.md)。
+
 ## 核心优势
 
 - **配置驱动**：数据选择、科学参数、资源和输出路径集中保存在可审核配置中。
@@ -190,6 +193,13 @@ global design payload、profile、Type-D 限制和 cross-session 输出契约见
 - surface、两种 GLM、fallback、beta、mask 和 metadata。
 - QC、人工审核、状态、fingerprint、恢复、输出和已知限制。
 
+其他发布和实现文档：
+
+- [CHANGELOG](CHANGELOG.md)：当前候选相对旧版仓库的重要变化。
+- [RELEASE_CHECKLIST](RELEASE_CHECKLIST.md)：代码门禁、科学验证、隐私和发布步骤。
+- [Cross-session dynamic queue implementation notes](docs/development/cross-session-dynamic-queue.md)：
+  队列架构、确认过的决策、测试矩阵和仍待完成的 benchmark。
+
 查看当前 CLI 参数：
 
 ```bash
@@ -202,8 +212,14 @@ fmri-agent <COMMAND> --help
 
 ```bash
 python -m pip install -e '.[glm,dev]'
+python -m ruff check .
 python -m pytest
 ```
+
+GitHub Actions 对 `main`、`dev`、相关 pull request 和 `v*` 标签运行相同的基础门禁，并
+额外验证 Python 3.9/3.12/3.14、sdist/wheel、Twine metadata 和安装后的 CLI。
+`main` 要求汇总检查 `Release gate` 成功；完整发布仍必须执行
+[发布检查清单](RELEASE_CHECKLIST.md)。
 
 提交问题时请提供去标识化后的配置、实际工具版本、run ID、相关 QC JSON 和最后一条
 命令日志。不要上传 DICOM、NIfTI、设计数组、受限路径或其他参与者数据。

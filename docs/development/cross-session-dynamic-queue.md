@@ -1,10 +1,12 @@
-# Cross-Session Dynamic Queue TODO
+# Cross-Session Dynamic Queue Implementation Notes
 
 ## Status
 
-This document is the implementation contract for subject-level scheduling across
-sessions. It separates execution scheduling from scientific modeling choices and
-keeps the existing single-session pipeline as a compatibility path.
+This document records the implementation contract and design history for
+subject-level scheduling across sessions. The implementation is integrated into
+`fmri_pipeline`; the public behavior and release requirements are defined by the
+[standard processing protocol](../../STANDARD_PROCESSING_PROTOCOL.md) and
+[release checklist](../../RELEASE_CHECKLIST.md).
 
 The first delivery target is preprocessing. GLM support must provide both:
 
@@ -15,10 +17,10 @@ The first delivery target is preprocessing. GLM support must provide both:
 The GLM mode must be selected explicitly and persisted. It must never be inferred
 from available files.
 
-Implementation status as of 2026-07-30:
+Implementation status as of 2026-08-10:
 
 - preprocessing, runtime/state support, the rolling coordinator, and both GLM
-  modes are implemented on `feat/cross-session-dynamic-queue`;
+  modes are integrated into the `dev` release candidate;
 - preprocessing runs are durable `epi_ready`, `applywarp`, and `downsample`
   phases; native and downsampled registration are separate milestones;
 - later-session volume preprocessing depends on shared anatomy and its own
@@ -27,7 +29,8 @@ Implementation status as of 2026-07-30:
 - commands publish durable PID/start-time activity records and validated tasks
   publish receipts, so a restarted coordinator waits for a matching live orphan
   before it validates outputs or retries the task;
-- the full automated test suite passes;
+- repository CI enforces Ruff, the automated test suite on Python 3.9, 3.12,
+  and 3.14, package metadata checks, and an installed-wheel CLI smoke test;
 - preparation recovery verifies recorded output stats and semantically validates
   anatomy and field-map images plus three-dimensional FreeSurfer brainmask and
   surface geometry, quarantining changed or invalid artifacts before rebuilding
@@ -66,7 +69,7 @@ Build a batch-level, resource-aware coordinator that:
 - preserves sequential scientific results and metadata ordering;
 - supports both single-session and cross-session GLM execution.
 
-## Non-Goals For The First Delivery
+## Non-Goals
 
 - Replacing the local executor with a cluster scheduler.
 - Combining session-private BIDS roots into one shared BIDS dataset.
@@ -681,31 +684,19 @@ Files: `fmri_pipeline/preprocess_batch.py`, `fmri_pipeline/scheduler.py`,
 Performance evidence is recorded separately and is not a timing-sensitive CI
 gate.
 
-## Rollout
+## Rollout Status
 
-1. Track this contract and record a clean baseline.
-2. Add process telemetry to sequential execution.
-3. Extract run and registration tasks without changing scheduling.
-4. Add run-level state and validation.
-5. Enable a rolling queue with two workers and compare outputs.
-6. Raise the rolling limit to 10 and calibrate defaults.
-7. Enable single-session GLM coordination with one, then two workers.
-8. Integrate cross-session GLM under a separate explicit command.
-9. Retain sequential preprocessing and single-session GLM compatibility.
+The scheduler, run-level state, rolling queue, single-session coordination,
+cross-session GLM, and compatibility paths are implemented. Step 7 benchmark and
+real-data equivalence items remain open and are release evidence, not
+timing-sensitive CI tests.
 
-## Git Worktree Delivery Plan
+## Source And Runtime Isolation
 
-Implementation is isolated in
-`/cy/code/fmri-toolkit-cross-session-queue` on
-`feat/cross-session-dynamic-queue`, based on the committed planning contract.
-All feature code, tests, and this updated contract are committed there; the
-original worktree is not used for implementation changes.
-
-One integrated feature branch is intentional because preparation tasks, runtime
-state, CLI plans, and both GLM modes share interfaces and recovery contracts.
-A future equivalence/resource benchmark may use another worktree, but worktrees
-must never run concurrently against the same subject output directory. The
-subject lock protects runtime outputs; source-tree isolation alone does not.
+The original feature worktrees and branches were retired after integration.
+Future benchmark work may use isolated source worktrees, but worktrees must never
+run concurrently against the same subject output directory. The subject lock
+protects runtime outputs; source-tree isolation alone does not.
 
 ## Confirmed Decisions
 

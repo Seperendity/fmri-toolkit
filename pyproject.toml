@@ -33,6 +33,7 @@ dev = ["pytest", "ruff", "black"]
 Homepage = "https://github.com/Seperendity/fmri-toolkit"
 Repository = "https://github.com/Seperendity/fmri-toolkit"
 Issues = "https://github.com/Seperendity/fmri-toolkit/issues"
+Changelog = "https://github.com/Seperendity/fmri-toolkit/blob/main/CHANGELOG.md"
 
 [project.scripts]
 fmri-agent = "fmri_pipeline.cli:main"
