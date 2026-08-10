@@ -5,18 +5,16 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
-import math
 import os
 import queue
 import socket
 import tempfile
 import threading
-import time
 from contextlib import AbstractContextManager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Dict, Mapping, Optional, Sequence, Tuple, Union
 
 
 GIB = float(1024 ** 3)

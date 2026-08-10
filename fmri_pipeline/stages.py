@@ -1763,7 +1763,6 @@ def _glmsingle_surface(ctx: StageContext) -> List[Path]:
         output = _surface_glm_output_dir(ctx, hemi)
         figures = output / "figures"
         output.parent.mkdir(parents=True, exist_ok=True)
-        typed = output / "TYPED_FITHRF_GLMDENOISE_RR.npy"
         typeb = output / "TYPEB_FITHRF.npy"
         condition_path = output / "condition_indices.npy"
         execution_report = (
@@ -1894,7 +1893,6 @@ def glmsingle(ctx: StageContext) -> List[Path]:
     figures = output / "figures"
     output.mkdir(parents=True, exist_ok=True)
     figures.mkdir(parents=True, exist_ok=True)
-    typed = output / "TYPED_FITHRF_GLMDENOISE_RR.npy"
     typeb = output / "TYPEB_FITHRF.npy"
     selected = _preferred_glm_output(output, config["fallback_model"])
     condition_path = output / "condition_indices.npy"
