@@ -45,8 +45,8 @@ python -m twine check --strict dist/*
 
 ## 3. Verify scientific behavior
 
-- [ ] 在记录完整版本的环境中运行代表性真实数据；至少记录 Python、dcm2niix、
-  dcm2bids、BIDS Validator、FSL、FreeSurfer 和 GLMsingle 版本。
+- [ ] 在记录完整版本的环境中运行代表性真实数据；确认 dcm2bids 3.2.0、dcm2niix
+  v1.0.20250505，并记录 Python、BIDS Validator、FSL、FreeSurfer 和 GLMsingle 版本。
 - [ ] 运行 `plan-batch`、`confirm-batch` 和全部目标 session 的滚动预处理。
 - [ ] 为每个 session 生成人工审核过的预处理 QC，并保存 reviewer、时间和结论。
 - [ ] 对同一输入比较顺序预处理与 rolling-10 输出，包括数组、shape、affine、header、
@@ -83,4 +83,5 @@ python -m twine check --strict dist/*
 - 尚未确定先发布 Alpha/RC，还是直接准备 stable `0.1.0`。
 - 真实数据下 rolling 与 sequential 预处理的数值等价性尚未形成发布证据。
 - 完整资源 benchmark、多 session 混合 run 场景和 SIGINT 进程树验收尚未关闭。
-- dcm2niix 和 dcm2bids 的正式兼容版本范围尚未冻结。
+- 发布验证环境尚需按冻结的 dcm2bids 3.2.0、dcm2niix v1.0.20250505 基线重建并
+  保存可复现的环境清单。

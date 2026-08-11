@@ -157,9 +157,10 @@ batch。代码还提供两个 sub04 专用 profile，它们只适用于对应的
 FSL 和 FreeSurfer。代码要求 BIDS Validator 1.15.0：优先使用匹配版本的
 `bids-validator`，否则调用 `npx --yes bids-validator@1.15.0`，后者可能需要网络。
 
-当前已验证的影像处理环境使用 FSL 6.0.5 和 FreeSurfer 6.0.0，但代码不强制这两个
-版本，也不锁定 dcm2niix 或 dcm2bids 的版本。正式处理必须记录实际可执行文件和软件
-版本；其他版本能够运行不代表结果与已验证环境等价。
+发布与真实数据验收使用以下固定影像处理基线：dcm2bids 3.2.0、dcm2niix
+v1.0.20250505、FSL 6.0.5 和 FreeSurfer 6.0.0。正式处理必须记录实际可执行文件路径
+和软件版本，并与该基线逐项核对。其他版本即使能够运行，也不得直接视为与已验证
+环境等价；使用前必须重新完成代表性真实数据验证和数值等价性检查。
 
 仓库 CI 验证 Python 单元测试、包构建和安装入口，不安装或运行 DICOM、FSL、FreeSurfer
 与真实 GLMsingle 工具链。软件版本发布前还必须按
