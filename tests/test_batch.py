@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+import nibabel as nib
 import numpy as np
 import pytest
 import yaml
@@ -15,6 +16,8 @@ from fmri_pipeline.batch import (
     run_batch,
     session_candidate,
 )
+from fmri_pipeline.batch_preflight import validate_batch_plan_artifacts
+from fmri_pipeline.bids_finalize import _sanitize_bids_json
 from fmri_pipeline.config import PipelineConfig
 from fmri_pipeline.discovery import DicomSeries
 
@@ -198,6 +201,127 @@ def test_batch_plan_requires_one_t1_in_ses01_and_none_later(tmp_path):
         _build_batch(tmp_path, [first, later], "later-t1")
 
 
+def test_batch_plan_stages_external_t1_and_rejects_dicom_conflict(tmp_path):
+    data_root = tmp_path / "raw"
+    missing = _candidate(
+        data_root / "missing_20250607_120000",
+        "20250607120000000000",
+        t1=False,
+    )
+    external = tmp_path / "existing" / "sub-05_ses-01_T1w.nii.gz"
+    external.parent.mkdir()
+    nib.save(
+        nib.Nifti1Image(np.ones((3, 4, 5), dtype=np.float32), np.eye(4)),
+        external,
+    )
+    external.with_name("sub-05_ses-01_T1w.json").write_text(
+        json.dumps({"Manufacturer": "Test", "PatientName": "P005"}),
+        encoding="utf-8",
+    )
+
+    batch_path = _build_batch(
+        tmp_path,
+        [missing],
+        "external-t1",
+        external_t1=external,
+    )
+    batch = yaml.safe_load(batch_path.read_text())
+    assert batch["sessions"][0]["has_t1"] is True
+    assert batch["sessions"][0]["t1_source"] == "external"
+    config = PipelineConfig.from_file(batch["sessions"][0]["config"])
+    provenance = config.data["dataset"]["additional_sources"][0]
+    staged = Path(provenance["staged_path"])
+    assert staged.is_file()
+    assert staged.read_bytes() == external.read_bytes()
+    staged_sidecar = Path(provenance["staged_sidecar_path"])
+    assert "PatientName" not in json.loads(staged_sidecar.read_text())
+    assert provenance["source_sidecar_sha256"] != provenance[
+        "staged_sidecar_sha256"
+    ]
+
+    result = confirm_batch(batch_path, "Reviewer")
+    assert result["confirmed_parameters"] > 0
+    confirmed = PipelineConfig.from_file(batch["sessions"][0]["config"])
+    assert confirmed.data["review"]["parameters"]["/anatomical/external_t1"][
+        "status"
+    ] == "confirmed"
+    assert _sanitize_bids_json(Path(config.data["outputs"]["bids_dir"])) == {}
+    validate_batch_plan_artifacts(batch_path, load_batch(batch_path))
+
+    staged.write_bytes(b"tampered")
+    with pytest.raises(ValueError, match="hash mismatch for staged external T1"):
+        confirm_batch(batch_path, "Reviewer")
+
+    discovered = _candidate(
+        data_root / "dicom_20250608_120000",
+        "20250608120000000000",
+        t1=True,
+    )
+    with pytest.raises(ValueError, match="conflicts with a T1w series"):
+        _build_batch(
+            tmp_path,
+            [discovered],
+            "external-conflict",
+            external_t1=external,
+        )
+
+
+def test_confirm_batch_preflight_reports_all_missing_artifacts(tmp_path):
+    data_root = tmp_path / "raw"
+    candidate = _candidate(
+        data_root / "scan_20250607_120000",
+        "20250607120000000000",
+        t1=True,
+    )
+    batch_path = _build_batch(tmp_path, [candidate], "preflight-missing")
+    payload = yaml.safe_load(batch_path.read_text())
+    config = PipelineConfig.from_file(payload["sessions"][0]["config"])
+    batch_path.with_name("batch_manifest.tsv").unlink()
+    (config.session_workdir / "run_manifest.json").unlink()
+    Path(config.data["conversion"]["dcm2bids_config"]).unlink()
+
+    with pytest.raises(ValueError, match="batch plan preflight failed") as error:
+        confirm_batch(batch_path, "Reviewer")
+    message = str(error.value)
+    assert "missing batch manifest" in message
+    assert "missing run manifest" in message
+    assert "missing dcm2bids config" in message
+
+
+def test_batch_preflight_rejects_subject_drift_and_stale_review_manifest(tmp_path):
+    data_root = tmp_path / "raw"
+    candidate = _candidate(
+        data_root / "scan_20250607_120000",
+        "20250607120000000000",
+        t1=True,
+    )
+    batch_path = _build_batch(tmp_path, [candidate], "preflight-drift")
+    payload = load_batch(batch_path)
+    config_path = Path(payload["sessions"][0]["config"])
+    original_config = config_path.read_text(encoding="utf-8")
+    config_data = yaml.safe_load(original_config)
+    config_data["selection"]["subjects"] = ["sub-99"]
+    config_path.write_text(
+        yaml.safe_dump(config_data, sort_keys=False),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="config selects sub-99 instead of sub-05"):
+        confirm_batch(batch_path, "Reviewer")
+
+    config_path.write_text(original_config, encoding="utf-8")
+    manifest_path = batch_path.with_name("batch_manifest.tsv")
+    manifest_path.write_text(
+        manifest_path.read_text(encoding="utf-8") + "stale\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        ValueError,
+        match="batch manifest contents do not match batch.yaml",
+    ):
+        confirm_batch(batch_path, "Reviewer")
+
+
 def test_batch_plan_requires_ses01_override_and_registration_run(tmp_path):
     data_root = tmp_path / "raw"
     first = _candidate(
@@ -279,7 +403,7 @@ def test_load_batch_rejects_protocol_field_tampering(tmp_path):
 
     invalid = json.loads(json.dumps(batch))
     invalid["sessions"][0]["has_t1"] = False
-    assert_invalid(invalid, "ses-01 must record exactly one")
+    assert_invalid(invalid, "ses-01 must record an available T1w source")
 
     invalid = json.loads(json.dumps(batch))
     invalid["sessions"][1]["has_t1"] = True

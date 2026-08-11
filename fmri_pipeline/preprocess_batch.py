@@ -23,6 +23,7 @@ import nibabel as nib
 import numpy as np
 
 from .batch import load_batch
+from .batch_preflight import validate_batch_plan_artifacts
 from .commands import CommandRunner
 from .config import PipelineConfig
 from .orchestrator import (
@@ -2272,6 +2273,7 @@ def run_preprocess_sessions(
 ) -> Dict[str, object]:
     batch_path = Path(batch).expanduser().resolve()
     payload = load_batch(batch_path)
+    validate_batch_plan_artifacts(batch_path, payload)
     if payload.get("review", {}).get("session_order") != "confirmed":
         raise ValueError(
             "batch session order is not confirmed; run confirm-batch first"

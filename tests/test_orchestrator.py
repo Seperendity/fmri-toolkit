@@ -611,6 +611,8 @@ def test_cli_exposes_batch_and_pending_design_workflow():
             "sub-05",
             "--freesurfer-subject",
             "sub05_recon",
+            "--external-t1",
+            "existing_T1w.nii.gz",
             "--slice-timing-file",
             "tcustom_epi.txt",
         ]
@@ -643,6 +645,7 @@ def test_cli_exposes_batch_and_pending_design_workflow():
     assert plan.slice_timing_file == "tcustom_epi.txt"
     assert batch.design_root is None and batch.runs is None
     assert batch.freesurfer_subject == "sub05_recon"
+    assert batch.external_t1 == "existing_T1w.nii.gz"
     assert batch.slice_timing_file == "tcustom_epi.txt"
     assert confirm.handler.__name__ == "_confirm_batch"
     assert attach.handler.__name__ == "_attach_design"

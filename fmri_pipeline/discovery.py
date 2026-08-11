@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import shutil
+import uuid
 
+import nibabel as nib
 import numpy as np
+from nibabel.filebasedimages import ImageFileError
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
 
+from .bids_finalize import sanitize_bids_metadata
 from .commands import CommandRunner
 from .config import (
     DEFAULT_FREESURFER_HOME,
@@ -19,6 +25,7 @@ from .config import (
     PipelineConfig,
 )
 from .design import load_design_array
+from .runtime import file_sha256
 
 
 @dataclass(frozen=True)
@@ -192,6 +199,138 @@ def write_dcm2bids_config(path: Union[Path, str]) -> Path:
     return destination
 
 
+def _external_t1_sidecar(path: Path) -> Path:
+    if not path.name.endswith(".nii.gz"):
+        raise ValueError(
+            "external T1 must be a gzip-compressed NIfTI file ending in .nii.gz"
+        )
+    return path.with_name(path.name[:-7] + ".json")
+
+
+def _copy_verified(source: Path, destination: Path, expected_sha256: str) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        if (
+            destination.is_symlink()
+            or not destination.is_file()
+            or file_sha256(destination) != expected_sha256
+        ):
+            raise FileExistsError(
+                f"refusing to overwrite staged external T1 artifact: {destination}"
+            )
+        return
+    temporary = destination.with_name(f".{destination.name}.tmp-{uuid.uuid4().hex}")
+    try:
+        shutil.copy2(source, temporary)
+        if file_sha256(temporary) != expected_sha256:
+            raise OSError(f"external T1 copy verification failed: {source}")
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _write_verified_bytes(destination: Path, content: bytes) -> str:
+    expected_sha256 = hashlib.sha256(content).hexdigest()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        if (
+            destination.is_symlink()
+            or not destination.is_file()
+            or file_sha256(destination) != expected_sha256
+        ):
+            raise FileExistsError(
+                f"refusing to overwrite staged external T1 artifact: {destination}"
+            )
+        return expected_sha256
+    temporary = destination.with_name(f".{destination.name}.tmp-{uuid.uuid4().hex}")
+    try:
+        temporary.write_bytes(content)
+        if file_sha256(temporary) != expected_sha256:
+            raise OSError(
+                f"external T1 sidecar write verification failed: {destination}"
+            )
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return expected_sha256
+
+
+def stage_external_t1(
+    source: Union[Path, str],
+    *,
+    bids_dir: Union[Path, str],
+    subject: str,
+    session: str,
+) -> Dict[str, object]:
+    """Validate and copy an explicitly selected T1 into an isolated BIDS tree."""
+    source_path = Path(source).expanduser().resolve()
+    if not source_path.is_file():
+        raise FileNotFoundError(f"external T1 does not exist: {source_path}")
+    source_sidecar = _external_t1_sidecar(source_path)
+    if not source_sidecar.is_file():
+        raise FileNotFoundError(
+            f"external T1 JSON sidecar does not exist: {source_sidecar}"
+        )
+    try:
+        metadata = json.loads(source_sidecar.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as error:
+        raise ValueError(
+            f"external T1 JSON sidecar is invalid: {source_sidecar}"
+        ) from error
+    if not isinstance(metadata, dict):
+        raise ValueError(
+            f"external T1 JSON sidecar must contain an object: {source_sidecar}"
+        )
+    try:
+        image = nib.load(str(source_path))
+        voxel_data = np.asanyarray(image.dataobj)
+    except (EOFError, ImageFileError, OSError, ValueError) as error:
+        raise ValueError(
+            f"external T1 is not a readable NIfTI image: {source_path}"
+        ) from error
+    if len(image.shape) != 3 or any(int(size) < 1 for size in image.shape):
+        raise ValueError(f"external T1 must be a non-empty 3D image: {source_path}")
+    if voxel_data.shape != image.shape:
+        raise ValueError(f"external T1 voxel data shape is invalid: {source_path}")
+    if image.affine.shape != (4, 4) or not np.isfinite(image.affine).all():
+        raise ValueError(f"external T1 affine must be finite: {source_path}")
+    del voxel_data
+
+    source_sha256 = file_sha256(source_path)
+    source_sidecar_sha256 = file_sha256(source_sidecar)
+    sanitized_metadata, removed_fields = sanitize_bids_metadata(metadata)
+    staged_sidecar_content = json.dumps(
+        sanitized_metadata, indent=2, ensure_ascii=False
+    ).encode("utf-8")
+    target_dir = Path(bids_dir).expanduser().resolve() / subject / session / "anat"
+    target = target_dir / f"{subject}_{session}_T1w.nii.gz"
+    target_sidecar = target_dir / f"{subject}_{session}_T1w.json"
+    if source_path == target or source_sidecar == target_sidecar:
+        raise ValueError(
+            "external T1 source must be outside the isolated BIDS destination"
+        )
+    _copy_verified(source_path, target, source_sha256)
+    staged_sidecar_sha256 = _write_verified_bytes(
+        target_sidecar, staged_sidecar_content
+    )
+    return {
+        "kind": "external_t1",
+        "path": str(source_path),
+        "sidecar_path": str(source_sidecar),
+        "staged_path": str(target),
+        "staged_sidecar_path": str(target_sidecar),
+        "sha256": source_sha256,
+        "source_sidecar_sha256": source_sidecar_sha256,
+        "staged_sidecar_sha256": staged_sidecar_sha256,
+        "sidecar_fields_removed": removed_fields,
+        "shape": [int(size) for size in image.shape],
+        "selected": True,
+        "reason": (
+            "explicitly provided for this participant; identity requires confirmation"
+        ),
+    }
+
+
 def _canonical_bids_label(value: str, prefix: str) -> str:
     label = value.removeprefix(f"{prefix}-")
     if not label or not re.fullmatch(r"[A-Za-z0-9]+", label):
@@ -297,6 +436,13 @@ def build_sample_plan(
     session = _canonical_bids_label(session, "ses")
     selected_runs = _normalize_run_labels(selected_runs)
     work = Path(workdir).expanduser().resolve()
+    raw_t1_count = sum(item.kind == "t1w" for item in series)
+    if external_t1 is not None and shared_anatomy is not None:
+        raise ValueError("external T1 cannot be combined with shared anatomy")
+    if external_t1 is not None and raw_t1_count:
+        raise ValueError(
+            "external T1 conflicts with a T1w series discovered in the DICOM source"
+        )
     bold = sorted(
         (item for item in series if item.kind == "bold"),
         key=lambda item: item.series_number,
@@ -354,12 +500,12 @@ def build_sample_plan(
     additional_sources = []
     if external_t1:
         additional_sources.append(
-            {
-                "kind": "external_t1_candidate",
-                "path": str(Path(external_t1).expanduser().resolve()),
-                "selected": False,
-                "reason": "identity cannot be verified from anonymized metadata",
-            }
+            stage_external_t1(
+                external_t1,
+                bids_dir=work / "bids",
+                subject=subject,
+                session=session,
+            )
         )
 
     outputs = {
@@ -596,6 +742,26 @@ def build_sample_plan(
         data["review"]["notes"].append(
             "T1 and anatomical derivatives are shared from "
             f"{shared_anatomy['source_session']}; field-map processing remains session-specific."
+        )
+    if additional_sources:
+        external = additional_sources[0]
+        data["review"]["parameters"]["/anatomical/external_t1"] = {
+            "source": "cli_argument",
+            "status": "needs_confirmation",
+            "value": {
+                "source_path": external["path"],
+                "staged_path": external["staged_path"],
+                "sha256": external["sha256"],
+                "source_sidecar_sha256": external["source_sidecar_sha256"],
+                "staged_sidecar_sha256": external["staged_sidecar_sha256"],
+                "sidecar_fields_removed": external[
+                    "sidecar_fields_removed"
+                ],
+            },
+        }
+        data["review"]["notes"].append(
+            "External T1 was copied into the isolated BIDS tree; confirm that it "
+            "belongs to the selected participant."
         )
     return PipelineConfig.from_dict(data)
 

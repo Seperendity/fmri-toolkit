@@ -188,12 +188,46 @@ def _finalize_bids(ctx: StageContext, outputs: Iterable[Path]) -> List[Path]:
     return sorted(set(artifacts), key=str)
 
 
+def _converted_bids_issues(ctx: StageContext) -> List[str]:
+    resolver = ctx.resolver
+    requirements = []
+    if _t1_selector(ctx)["strategy"] == "same_session_first_valid":
+        requirements.append(("anat", "T1w", None, None))
+    requirements.extend(
+        ("func", "bold", ctx.config.data["selection"]["tasks"][0], run)
+        for run in ctx.config.data["selection"]["runs"]
+    )
+    requirements.extend(
+        ("fmap", suffix, None, None)
+        for suffix in ("magnitude1", "magnitude2", "phasediff")
+    )
+
+    issues = []
+    for datatype, suffix, task, run in requirements:
+        matches = resolver.query(
+            subject=ctx.subject,
+            session=ctx.session,
+            datatype=datatype,
+            suffix=suffix,
+            task=task,
+            run=run,
+        )
+        label = f"run-{run} {suffix}" if run is not None else suffix
+        if len(matches) != 1:
+            issues.append(f"expected one {label}, found {len(matches)}")
+            continue
+        sidecar = _sidecar(matches[0])
+        if not sidecar.is_file():
+            issues.append(f"missing {label} JSON sidecar: {sidecar}")
+    return issues
+
+
 def convert_bids(ctx: StageContext) -> List[Path]:
     conversion = ctx.config.data["conversion"]
     bids_dir = Path(ctx.outputs["bids_dir"])
     subject_dir = bids_dir / f"sub-{ctx.subject_label}" / f"ses-{ctx.session_label}"
     existing = list(subject_dir.rglob("*.nii.gz")) if subject_dir.exists() else []
-    if existing and not ctx.overwrite:
+    if not _converted_bids_issues(ctx) and not ctx.overwrite:
         return _finalize_bids(ctx, existing)
     command = [
         conversion["command"],
@@ -212,8 +246,12 @@ def convert_bids(ctx: StageContext) -> List[Path]:
         command.extend(["--force_dcm2bids", "--clobber"])
     ctx.runner.run(command)
     outputs = sorted(subject_dir.rglob("*.nii.gz"))
-    if not outputs:
-        raise RuntimeError("dcm2bids completed without producing NIfTI files")
+    issues = _converted_bids_issues(ctx)
+    if issues:
+        raise RuntimeError(
+            "dcm2bids completed without all required BIDS artifacts:\n- "
+            + "\n- ".join(issues)
+        )
     return _finalize_bids(ctx, outputs)
 
 

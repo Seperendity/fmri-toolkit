@@ -14,6 +14,7 @@ import yaml
 
 import fmri_pipeline.preprocess_batch as preprocess_batch_module
 
+from fmri_pipeline.batch import _write_batch_files
 from fmri_pipeline.config import PipelineConfig
 from fmri_pipeline.preprocess_batch import (
     BatchPreprocessCoordinator,
@@ -142,6 +143,9 @@ def _batch(tmp_path: Path, run_counts=(3, 2, 2)) -> Path:
         session = f"ses-{index:02d}"
         session_work = work / session
         data = minimal_config(session_work)
+        source_dir = tmp_path / "dicom" / session
+        source_dir.mkdir(parents=True)
+        data["dataset"]["root"] = str(source_dir)
         data["outputs"]["workdir"] = str(work)
         data["outputs"]["preproc_dir"] = str(shared_preproc)
         data["outputs"]["qc_dir"] = str(session_work / "qc")
@@ -172,6 +176,29 @@ def _batch(tmp_path: Path, run_counts=(3, 2, 2)) -> Path:
             }
         config = PipelineConfig.from_dict(data)
         config_path = config.save(session_work / "pipeline.yaml")
+        dcm_config = Path(config.data["conversion"]["dcm2bids_config"])
+        dcm_config.parent.mkdir(parents=True, exist_ok=True)
+        dcm_config.write_text("{}\n", encoding="utf-8")
+        (session_work / "run_manifest.json").write_text(
+            json.dumps(
+                {
+                    "series": [
+                        {"series_number": index, "kind": "bold"}
+                        for index, _run in enumerate(runs, start=1)
+                    ],
+                    "run_mapping": [
+                        {
+                            "run": run,
+                            "series_number": index,
+                            "series_description": f"TASK{index}",
+                            "selected": True,
+                        }
+                        for index, run in enumerate(runs, start=1)
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
         bids = Path(config.data["outputs"]["bids_dir"])
         for run in runs:
             bold = (
@@ -197,8 +224,11 @@ def _batch(tmp_path: Path, run_counts=(3, 2, 2)) -> Path:
             {
                 "session": session,
                 "acquisition_time": f"202501{index:02d}120000000000",
+                "time_source": "test",
+                "source_dir": config.data["dataset"]["root"],
                 "config": str(config_path),
                 "has_t1": index == 1,
+                "t1_source": "dicom" if index == 1 else "shared_ses-01",
                 "anatomy_source_session": "ses-01",
                 "runs": runs,
             }
@@ -210,34 +240,29 @@ def _batch(tmp_path: Path, run_counts=(3, 2, 2)) -> Path:
     )
     batch_path = work / "batch.yaml"
     batch_path.parent.mkdir(parents=True, exist_ok=True)
-    batch_path.write_text(
-        yaml.safe_dump(
-            {
-                "schema_version": 1,
-                "subject": "sub-01",
-                "workdir": str(work),
-                "anatomy_session": "ses-01",
-                "review": {
-                    "session_order": "confirmed",
-                    "confirmed_by": "test",
-                },
-                "batch_execution": {
-                    "max_run_workers": 2,
-                    "max_heavy_workers": 2,
-                    "max_io_workers": 2,
-                    "memory_budget_gb": 64,
-                    "memory_reserve_gb": 0,
-                    "applywarp_memory_gb": 1,
-                    "mri_convert_memory_gb": 1,
-                    "resource_sample_interval_seconds": 0.05,
-                    "max_attempts": 1,
-                },
-                "sessions": sessions,
-            },
-            sort_keys=False,
-        ),
-        encoding="utf-8",
-    )
+    payload = {
+        "schema_version": 1,
+        "subject": "sub-01",
+        "workdir": str(work),
+        "anatomy_session": "ses-01",
+        "review": {
+            "session_order": "confirmed",
+            "confirmed_by": "test",
+        },
+        "batch_execution": {
+            "max_run_workers": 2,
+            "max_heavy_workers": 2,
+            "max_io_workers": 2,
+            "memory_budget_gb": 64,
+            "memory_reserve_gb": 0,
+            "applywarp_memory_gb": 1,
+            "mri_convert_memory_gb": 1,
+            "resource_sample_interval_seconds": 0.05,
+            "max_attempts": 1,
+        },
+        "sessions": sessions,
+    }
+    _write_batch_files(batch_path, payload)
     return batch_path
 
 

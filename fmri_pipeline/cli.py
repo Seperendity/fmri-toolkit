@@ -132,6 +132,7 @@ def _plan_batch(args: argparse.Namespace) -> int:
         authors=args.author,
         freesurfer_subject=args.freesurfer_subject,
         anatomy_session=args.anatomy_session,
+        external_t1=Path(args.external_t1) if args.external_t1 else None,
         slice_timing_file=(
             Path(args.slice_timing_file) if args.slice_timing_file else None
         ),
@@ -1146,6 +1147,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan_batch.add_argument("--dataset-id")
     plan_batch.add_argument("--author", action="append", default=[])
     plan_batch.add_argument("--freesurfer-subject", required=True)
+    plan_batch.add_argument("--external-t1")
     plan_batch.add_argument(
         "--anatomy-session",
         help="fixed acquisition protocol requires ses-01 when specified",

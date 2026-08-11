@@ -90,6 +90,17 @@ fmri-agent plan-batch \
 映射，并在后续配准和表面投影中使用它，因此不能省略。`--dataset-id` 和可重复使用的
 `--author` 用于 BIDS 数据集元数据；其余参数按数据与实验设计需要提供，详见协议。
 
+如果 `ses-01` 没有 T1w DICOM 序列，可增加以下参数复用已经确认的 T1w：
+
+```bash
+  --external-t1 /path/to/sub-XX_ses-01_T1w.nii.gz
+```
+
+必须同时存在对应的 JSON sidecar。规划阶段会完整读取 NIfTI 体素，将图像和经过
+隐私脱敏的 sidecar 复制到隔离的 `ses-01` BIDS 目录，分别记录源文件与 staged
+文件哈希，并要求确认 participant 身份。`ses-01` 已有 T1w 序列时不要传入该参数；
+同时提供 DICOM T1w 和 `--external-t1` 会直接报错。
+
 该命令只发现数据、推导参数并生成计划，不执行影像处理：
 
 - `batch.yaml`：后续所有 batch 命令的被试级入口和调度依据。`confirm-batch`、
@@ -100,6 +111,14 @@ fmri-agent plan-batch \
   design 和配置路径。
 - `ses-XX/pipeline.yaml`：单个 session 的完整可执行配置，固化输入、输出、DICOM 映射、
   预处理、FreeSurfer、GLM、资源和参数审核状态；后续命令实际按这些配置运行。
+- `ses-XX/run_manifest.json`：从已发现 DICOM 序列到 BIDS run 标签的必需冻结映射。
+  后续命令只校验该文件，不会自动重建。
+
+预检会把每个 config 和配套 manifest 与 batch 的 participant、session、run 选择、
+源目录及工作目录逐项绑定。
+
+应把 `plan-batch` 生成的整个工作目录视为不可拆分的执行计划；不要只复制或手工创建
+`batch.yaml` 或单独的 `pipeline.yaml`。
 
 ### 2. 审核并确认
 

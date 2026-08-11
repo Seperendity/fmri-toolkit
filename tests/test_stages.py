@@ -15,6 +15,7 @@ from fmri_pipeline.config import PipelineConfig
 from fmri_pipeline.stages import (
     StageContext,
     anat_fieldmap,
+    convert_bids,
     dicom_bids_audit,
     glmsingle,
     mask_betas,
@@ -26,6 +27,74 @@ from fmri_pipeline.stages import (
     volume_to_surface,
 )
 from test_config import minimal_config
+
+
+def test_convert_bids_does_not_treat_staged_external_t1_as_completed(
+    tmp_path: Path, monkeypatch
+):
+    data = minimal_config(tmp_path)
+    session_dir = (
+        Path(data["outputs"]["bids_dir"]) / "sub-01" / "ses-01"
+    )
+    staged_t1 = session_dir / "anat" / "sub-01_ses-01_T1w.nii.gz"
+    staged_t1.parent.mkdir(parents=True)
+    staged_t1.write_bytes(b"external-t1")
+    staged_t1.with_name("sub-01_ses-01_T1w.json").write_text("{}")
+    partial_fmap = (
+        session_dir / "fmap" / "sub-01_ses-01_magnitude1.nii.gz"
+    )
+    partial_fmap.parent.mkdir(parents=True)
+    partial_fmap.write_bytes(b"partial-fieldmap")
+    partial_fmap.with_name("sub-01_ses-01_magnitude1.json").write_text("{}")
+    data["dataset"]["additional_sources"] = [
+        {
+            "kind": "external_t1",
+            "selected": True,
+            "staged_path": str(staged_t1),
+        }
+    ]
+    converted_bold = (
+        session_dir / "func" / "sub-01_ses-01_task-visual_run-01_bold.nii.gz"
+    )
+
+    class FakeRunner:
+        def __init__(self):
+            self.commands = []
+
+        def run(self, command):
+            self.commands.append(command)
+            converted_bold.parent.mkdir(parents=True)
+            converted_bold.write_bytes(b"converted-bold")
+            converted_bold.with_name(
+                "sub-01_ses-01_task-visual_run-01_bold.json"
+            ).write_text("{}")
+            for suffix in ("magnitude1", "magnitude2", "phasediff"):
+                image = (
+                    session_dir
+                    / "fmap"
+                    / f"sub-01_ses-01_{suffix}.nii.gz"
+                )
+                image.parent.mkdir(parents=True, exist_ok=True)
+                image.write_bytes(b"converted-fieldmap")
+                image.with_name(
+                    f"sub-01_ses-01_{suffix}.json"
+                ).write_text("{}")
+
+    runner = FakeRunner()
+    monkeypatch.setattr(
+        stages_module,
+        "_finalize_bids",
+        lambda _ctx, outputs: sorted(outputs),
+    )
+    context = StageContext(PipelineConfig.from_dict(data), runner, None, "run")
+
+    outputs = convert_bids(context)
+    assert len(runner.commands) == 1
+    assert staged_t1 in outputs
+    assert converted_bold in outputs
+
+    convert_bids(context)
+    assert len(runner.commands) == 1
 
 
 def test_dicom_audit_checks_series_identity_and_writes_failure_report(tmp_path: Path):

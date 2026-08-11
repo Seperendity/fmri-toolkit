@@ -16,6 +16,9 @@
   掩膜导出和 trial/condition/session metadata。
 - 基于 GitHub Actions 的 `Release gate`：Ruff、Python 3.9/3.12/3.14 测试矩阵、
   sdist/wheel 构建、Twine 严格检查和安装后 CLI smoke test。
+- `plan-batch --external-t1`：在 ses-01 未采集 T1 时完整校验并隔离复制既有 T1，
+  对 staged JSON 执行隐私脱敏并分别记录源/staged 哈希；确认和执行前会绑定校验
+  batch、config、run manifest 和人工审核 TSV。
 
 ### Changed
 

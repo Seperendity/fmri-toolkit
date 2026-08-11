@@ -14,6 +14,11 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import yaml
 
 from .bids_finalize import write_events_files
+from .batch_preflight import (
+    BATCH_MANIFEST_FIELDS,
+    batch_manifest_rows,
+    validate_batch_plan_artifacts,
+)
 from .config import PipelineConfig
 from .discovery import (
     DicomSeries,
@@ -197,30 +202,14 @@ def _write_batch_files(batch_path: Path, payload: Dict[str, object]) -> None:
     with batch_path.open("w", encoding="utf-8") as handle:
         yaml.safe_dump(payload, handle, sort_keys=False, allow_unicode=True)
     manifest = batch_path.with_name("batch_manifest.tsv")
-    fields = [
-        "session",
-        "acquisition_time",
-        "time_source",
-        "source_dir",
-        "runs",
-        "has_t1",
-        "anatomy_source_session",
-        "design_path",
-        "design_status",
-        "config",
-    ]
     with manifest.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields, delimiter="\t")
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=BATCH_MANIFEST_FIELDS,
+            delimiter="\t",
+        )
         writer.writeheader()
-        for item in payload["sessions"]:
-            writer.writerow(
-                {
-                    **{field: item.get(field, "") for field in fields},
-                    "runs": " ".join(item["runs"]),
-                    "has_t1": str(bool(item["has_t1"])).lower(),
-                    "design_path": item.get("design_path") or "",
-                }
-            )
+        writer.writerows(batch_manifest_rows(payload))
 
 
 def build_batch_plan(
@@ -236,6 +225,7 @@ def build_batch_plan(
     freesurfer_subject: Optional[str],
     anatomy_session: Optional[str] = None,
     slice_timing_file: Optional[Path] = None,
+    external_t1: Optional[Path] = None,
 ) -> Path:
     if not candidates:
         raise ValueError("batch planning requires at least one discovered session")
@@ -259,9 +249,14 @@ def build_batch_plan(
             )
 
     first_t1_count = sum(item.kind == "t1w" for item in labeled[0][1].series)
-    if first_t1_count != 1:
+    if external_t1 is not None and first_t1_count:
         raise ValueError(
-            "the acquisition protocol requires exactly one T1w series in ses-01; "
+            "external T1 conflicts with a T1w series discovered in ses-01 DICOM"
+        )
+    if external_t1 is None and first_t1_count != 1:
+        raise ValueError(
+            "the acquisition protocol requires exactly one T1w series in ses-01 "
+            "or --external-t1 when no T1w was acquired; "
             f"found {first_t1_count} in {labeled[0][1].source_dir}"
         )
     later_t1_sessions = [
@@ -320,6 +315,7 @@ def build_batch_plan(
             dataset_id=dataset_id,
             authors=list(authors),
             freesurfer_subject=freesurfer_subject,
+            external_t1=external_t1 if session == anatomy_label else None,
             shared_anatomy=shared_anatomy,
             slice_timing_file=slice_timing_file,
         )
@@ -351,7 +347,20 @@ def build_batch_plan(
                 "time_source": candidate.time_source,
                 "source_dir": str(candidate.source_dir),
                 "runs": config.data["selection"]["runs"],
-                "has_t1": any(item.kind == "t1w" for item in candidate.series),
+                "has_t1": (
+                    session == anatomy_label
+                    and (
+                        any(item.kind == "t1w" for item in candidate.series)
+                        or external_t1 is not None
+                    )
+                ),
+                "t1_source": (
+                    "external"
+                    if session == anatomy_label and external_t1 is not None
+                    else "dicom"
+                    if session == anatomy_label
+                    else "shared_ses-01"
+                ),
                 "anatomy_source_session": anatomy_label,
                 "design_path": str(design_path) if design_path else None,
                 "design_status": config.data["review"]["parameters"]["/glm/design"][
@@ -403,7 +412,7 @@ def load_batch(path: Path) -> Dict[str, object]:
             "batch anatomy_session must be ses-01 under the acquisition protocol"
         )
     if sessions[0].get("has_t1") is not True:
-        raise ValueError("batch ses-01 must record exactly one detected T1w series")
+        raise ValueError("batch ses-01 must record an available T1w source")
     later_t1_sessions = [
         item["session"] for item in sessions[1:] if item.get("has_t1") is not False
     ]
@@ -435,6 +444,11 @@ def confirm_batch(path: Path, reviewer: str) -> Dict[str, object]:
         raise ValueError("batch reviewer must be non-empty")
     batch_path = Path(path).expanduser().resolve()
     payload = load_batch(batch_path)
+    validate_batch_plan_artifacts(
+        batch_path,
+        payload,
+        require_external_sources=True,
+    )
     confirmed = 0
     for item in payload["sessions"]:
         config_path = Path(item["config"])
@@ -584,6 +598,7 @@ def run_batch(
         )
     batch_path = Path(batch).expanduser().resolve()
     payload = load_batch(batch_path)
+    validate_batch_plan_artifacts(batch_path, payload)
     if payload.get("review", {}).get("session_order") != "confirmed":
         raise ValueError(
             "batch session order is not confirmed; run confirm-batch first"

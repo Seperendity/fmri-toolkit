@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -65,18 +65,28 @@ def _sidecar(path: Path) -> Path:
     return path.with_name(path.name[:-7] + ".json")
 
 
+def sanitize_bids_metadata(
+    metadata: Mapping[str, Any],
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Remove sensitive fields using the same policy for staging and finalization."""
+    sanitized = dict(metadata)
+    removed = sorted(
+        field for field in SENSITIVE_SIDECAR_FIELDS if field in sanitized
+    )
+    for field in removed:
+        sanitized.pop(field)
+    return sanitized, removed
+
+
 def _sanitize_bids_json(root: Path) -> Dict[str, int]:
     removed: Dict[str, int] = {}
     for path in sorted(root.rglob("*.json")):
         metadata = _read_json(path)
-        changed = False
-        for field in SENSITIVE_SIDECAR_FIELDS:
-            if field in metadata:
-                metadata.pop(field)
-                removed[field] = removed.get(field, 0) + 1
-                changed = True
-        if changed:
-            _write_json(path, metadata)
+        sanitized, removed_fields = sanitize_bids_metadata(metadata)
+        for field in removed_fields:
+            removed[field] = removed.get(field, 0) + 1
+        if removed_fields:
+            _write_json(path, sanitized)
     return removed
 
 

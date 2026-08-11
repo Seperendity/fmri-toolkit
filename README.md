@@ -112,6 +112,20 @@ so it cannot be omitted. `--dataset-id` and a reusable `--author` populate BIDS
 dataset metadata. Supply other parameters as required by the data and experiment;
 see the protocol for details.
 
+When `ses-01` contains no T1w DICOM series, reuse a previously verified T1w
+image by adding:
+
+```bash
+  --external-t1 /path/to/sub-XX_ses-01_T1w.nii.gz
+```
+
+The matching JSON sidecar is required. Planning fully reads the NIfTI voxel
+data, copies the image and a privacy-sanitized sidecar into the isolated
+`ses-01` BIDS tree, and records separate source and staged hashes before
+requiring participant identity confirmation. Omit this option when `ses-01`
+already contains a T1w series. Providing both a DICOM T1w series and
+`--external-t1` is an error.
+
 This command discovers data, derives parameters, and creates plans. It does not
 run image processing:
 
@@ -126,6 +140,16 @@ run image processing:
   It freezes inputs, outputs, DICOM mappings, preprocessing, FreeSurfer, GLM,
   resources, and parameter review state. Later commands execute against these
   configurations.
+- `ses-XX/run_manifest.json`: The required frozen mapping from discovered DICOM
+  series to BIDS run labels. Later commands validate this file; they do not
+  recreate it.
+
+Preflight checks bind every config and companion manifest to the batch subject,
+session, run selection, source directory, and work directory.
+
+Treat the complete `plan-batch` work directory as one indivisible execution
+plan. Do not copy or hand-create only `batch.yaml` or individual
+`pipeline.yaml` files.
 
 ### 2. Review and Confirm
 
