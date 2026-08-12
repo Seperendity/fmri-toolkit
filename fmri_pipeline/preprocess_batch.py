@@ -57,6 +57,7 @@ from .runtime import (
     TelemetryWriter,
     atomic_write_json,
     process_matches,
+    resource_memory_contract,
     resolve_resource_limits,
     utc_now,
 )
@@ -1910,13 +1911,18 @@ class BatchPreprocessCoordinator:
                     ],
                 }
             )
+        telemetry = {
+            "path": str(self.telemetry.path),
+            **self.telemetry.summary(),
+        }
+        resource_contract = resource_memory_contract(self.limits, telemetry)
         return {
             "schema_version": 2,
             "batch": str(self.batch_path),
             "plan_id": self.plan_id,
             "subject": self.subject,
             "status": status,
-            "valid": status == "completed",
+            "valid": status == "completed" and resource_contract["valid"],
             "requested_sessions": list(self.plan["requested_sessions"]),
             "dependency_only_sessions": list(
                 self.plan["dependency_only_sessions"]
@@ -1932,10 +1938,8 @@ class BatchPreprocessCoordinator:
                 **self.resources.snapshot(),
                 "system": asdict(self.system_resources),
             },
-            "telemetry": {
-                "path": str(self.telemetry.path),
-                **self.telemetry.summary(),
-            },
+            "telemetry": telemetry,
+            "resource_contract": resource_contract,
         }
 
     def _write_report(self, status: str) -> Dict[str, object]:
@@ -2262,6 +2266,7 @@ def run_preprocess_sessions(
     memory_budget_gb: Optional[float] = None,
     memory_reserve_gb: Optional[float] = None,
     applywarp_memory_gb: Optional[float] = None,
+    mri_convert_memory_gb: Optional[float] = None,
     fail_fast: bool = False,
     retry_failed: bool = False,
     skip_prepare: bool = False,
@@ -2292,6 +2297,7 @@ def run_preprocess_sessions(
             "memory_budget_gb": memory_budget_gb,
             "memory_reserve_gb": memory_reserve_gb,
             "applywarp_memory_gb": applywarp_memory_gb,
+            "mri_convert_memory_gb": mri_convert_memory_gb,
         }.items()
         if value is not None
     }

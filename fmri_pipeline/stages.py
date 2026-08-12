@@ -34,6 +34,7 @@ from .protocol import (
     PROTOCOL_REGISTRATION_SESSION,
 )
 from .qc import write_preprocessing_qc_report
+from .runtime import atomic_write_text_if_changed
 from .state import StateStore
 
 
@@ -961,6 +962,8 @@ def preprocess_run(
 ) -> Dict[str, object]:
     """Preprocess one functional run without creating shared registration."""
     started = time.monotonic()
+    if phase not in PREPROCESS_RUN_PHASES:
+        raise ValueError(f"unsupported preprocessing phase: {phase}")
     if bold is None:
         selected = dict(
             zip(ctx.config.data["selection"]["runs"], _selected_bold(ctx))
@@ -1006,36 +1009,42 @@ def preprocess_run(
         raise ValueError(f"SliceTiming is absent from {sidecar}")
     timing_path = run_dir / "slice_timing_fraction.txt"
     slice_timing = ctx.config.data["preprocessing"]["slice_timing"]
-    if slice_timing["mode"] == "from_bids":
-        timing_path.write_text(
-            "\n".join(f"{float(value) / tr:.18e}" for value in timings) + "\n",
-            encoding="utf-8",
-        )
-    else:
-        source = Path(slice_timing["path"]).expanduser().resolve()
-        try:
-            fractions = [
-                float(line.strip())
-                for line in source.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            ]
-        except ValueError as error:
-            raise ValueError(
-                f"fixed slice timing contains a non-numeric value: {source}"
-            ) from error
-        if len(fractions) != len(timings):
-            raise ValueError(
-                f"fixed slice timing has {len(fractions)} entries but "
-                f"BIDS metadata has {len(timings)} slices: {source}"
+    if phase in {"complete", "epi_ready"}:
+        if slice_timing["mode"] == "from_bids":
+            timing_content = (
+                "\n".join(
+                    f"{float(value) / tr:.18e}" for value in timings
+                )
+                + "\n"
             )
-        if not np.isfinite(fractions).all() or any(
-            value < 0 or value >= 1 for value in fractions
-        ):
-            raise ValueError(
-                f"fixed slice timing fractions must be finite in [0, 1): {source}"
-            )
-        if source != timing_path.resolve():
-            shutil.copyfile(source, timing_path)
+            atomic_write_text_if_changed(timing_path, timing_content)
+        else:
+            source = Path(slice_timing["path"]).expanduser().resolve()
+            source_content = source.read_text(encoding="utf-8")
+            try:
+                fractions = [
+                    float(line.strip())
+                    for line in source_content.splitlines()
+                    if line.strip()
+                ]
+            except ValueError as error:
+                raise ValueError(
+                    f"fixed slice timing contains a non-numeric value: {source}"
+                ) from error
+            if len(fractions) != len(timings):
+                raise ValueError(
+                    f"fixed slice timing has {len(fractions)} entries but "
+                    f"BIDS metadata has {len(timings)} slices: {source}"
+                )
+            if not np.isfinite(fractions).all() or any(
+                value < 0 or value >= 1 for value in fractions
+            ):
+                raise ValueError(
+                    "fixed slice timing fractions must be finite in [0, 1): "
+                    f"{source}"
+                )
+            if source != timing_path.resolve():
+                atomic_write_text_if_changed(timing_path, source_content)
 
     stc = run_dir / "f_skip_stc.nii.gz"
     mc = run_dir / "f_skip_stc_mc.nii.gz"
@@ -1050,8 +1059,6 @@ def preprocess_run(
         "applywarp": preprocess_run_applywarp_output_paths(ctx, run),
         "downsample": preprocess_run_downsample_output_paths(ctx, run),
     }.get(phase)
-    if phase_outputs is None:
-        raise ValueError(f"unsupported preprocessing phase: {phase}")
     recovered = (
         all(path.exists() for path in phase_outputs) and not ctx.overwrite
     )

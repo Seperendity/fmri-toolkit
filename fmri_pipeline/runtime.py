@@ -76,6 +76,38 @@ def atomic_write_json(path: Union[Path, str], payload: object) -> Path:
     return destination
 
 
+def atomic_write_text_if_changed(
+    path: Union[Path, str], content: str, *, encoding: str = "utf-8"
+) -> bool:
+    """Atomically replace text only when its encoded contents changed."""
+    destination = Path(path)
+    encoded = content.encode(encoding)
+    if destination.is_file() and destination.read_bytes() == encoded:
+        return False
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{destination.name}.",
+        suffix=".tmp",
+        dir=str(destination.parent),
+    )
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(temporary), str(destination))
+        directory_fd = os.open(str(destination.parent), os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return True
+
+
 class CancellationError(RuntimeError):
     """Raised when coordinator shutdown cancels pending or running work."""
 
@@ -210,7 +242,7 @@ class ResourceLimits:
     memory_budget_gb: float = 600.0
     memory_reserve_gb: float = 300.0
     applywarp_memory_gb: float = 48.0
-    mri_convert_memory_gb: float = 8.0
+    mri_convert_memory_gb: float = 24.0
     effective_memory_budget_gb: float = 600.0
 
 
@@ -220,7 +252,7 @@ DEFAULT_BATCH_EXECUTION = {
     "max_heavy_workers": 10,
     "max_io_workers": 6,
     "applywarp_memory_gb": 48.0,
-    "mri_convert_memory_gb": 8.0,
+    "mri_convert_memory_gb": 24.0,
     "memory_budget_gb": 600.0,
     "memory_reserve_gb": 300.0,
     "glm_session_workers": 2,
@@ -280,6 +312,35 @@ def resolve_resource_limits(
             f"one task reservation of {largest:.2f} GiB"
         )
     return limits, resources
+
+
+def resource_memory_contract(
+    limits: ResourceLimits, telemetry: Mapping[str, object]
+) -> Dict[str, object]:
+    """Compare observed command RSS peaks with scheduler reservations."""
+    raw_peaks = telemetry.get("peak_rss_by_command_bytes", {})
+    peaks = raw_peaks if isinstance(raw_peaks, Mapping) else {}
+    reservations = {
+        "applywarp": float(limits.applywarp_memory_gb),
+        "mri_convert": float(limits.mri_convert_memory_gb),
+    }
+    commands: Dict[str, object] = {}
+    for command, reserved_gb in reservations.items():
+        observed_bytes = int(peaks.get(command, 0))
+        within_reservation = observed_bytes <= reserved_gb * GIB
+        commands[command] = {
+            "reserved_memory_gb": reserved_gb,
+            "observed_peak_rss_bytes": observed_bytes,
+            "observed_peak_rss_gb": observed_bytes / GIB,
+            "within_reservation": within_reservation,
+        }
+    return {
+        "valid": all(
+            bool(item["within_reservation"])
+            for item in commands.values()
+        ),
+        "commands": commands,
+    }
 
 
 @dataclass(frozen=True)

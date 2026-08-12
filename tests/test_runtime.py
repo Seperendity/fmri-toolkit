@@ -16,6 +16,8 @@ from fmri_pipeline.runtime import (
     SystemResources,
     TelemetryWriter,
     atomic_write_json,
+    atomic_write_text_if_changed,
+    resource_memory_contract,
     resolve_resource_limits,
 )
 
@@ -46,6 +48,18 @@ def test_resource_resolution_uses_available_memory_minus_reserve():
     assert system.affinity_cpus == 8
     assert limits.max_run_workers == 8
     assert limits.effective_memory_budget_gb == 70
+
+
+def test_resource_resolution_defaults_mri_convert_to_24_gib():
+    limits, _ = resolve_resource_limits(
+        {
+            "memory_budget_gb": 64,
+            "memory_reserve_gb": 0,
+        },
+        system=_system(available=100),
+    )
+
+    assert limits.mri_convert_memory_gb == 24.0
 
 
 def test_resource_resolution_rejects_a_task_that_can_never_fit():
@@ -179,6 +193,41 @@ def test_phase_lease_disables_duplicate_command_admission(tmp_path: Path):
     finally:
         outer.release()
         thread.join(timeout=1)
+
+
+def test_resource_memory_contract_flags_observed_overcommit():
+    limits = ResourceLimits(
+        applywarp_memory_gb=48,
+        mri_convert_memory_gb=24,
+    )
+    contract = resource_memory_contract(
+        limits,
+        {
+            "peak_rss_by_command_bytes": {
+                "applywarp": 47 * 1024 ** 3,
+                "mri_convert": 25 * 1024 ** 3,
+            }
+        },
+    )
+
+    assert contract["valid"] is False
+    assert contract["commands"]["applywarp"]["within_reservation"] is True
+    assert contract["commands"]["mri_convert"]["within_reservation"] is False
+
+
+def test_atomic_text_if_changed_preserves_mtime(tmp_path: Path):
+    output = tmp_path / "timing.txt"
+    assert atomic_write_text_if_changed(output, "0.0\n0.5\n") is True
+    before = output.stat()
+    time.sleep(0.002)
+
+    assert atomic_write_text_if_changed(output, "0.0\n0.5\n") is False
+    unchanged = output.stat()
+    assert unchanged.st_mtime_ns == before.st_mtime_ns
+
+    assert atomic_write_text_if_changed(output, "0.0\n0.25\n") is True
+    assert output.read_text(encoding="utf-8") == "0.0\n0.25\n"
+    assert not list(tmp_path.glob(".timing.txt.*.tmp"))
 
 
 def test_atomic_json_and_subject_lock(tmp_path: Path):

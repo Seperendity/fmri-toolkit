@@ -192,6 +192,7 @@ def _run_preprocess_sessions(args: argparse.Namespace) -> int:
         memory_budget_gb=args.memory_budget_gb,
         memory_reserve_gb=args.memory_reserve_gb,
         applywarp_memory_gb=args.applywarp_memory_gb,
+        mri_convert_memory_gb=args.mri_convert_memory_gb,
         fail_fast=args.fail_fast,
         retry_failed=args.retry_failed,
         skip_prepare=args.skip_prepare,
@@ -1185,6 +1186,7 @@ def build_parser() -> argparse.ArgumentParser:
     preprocess_sessions.add_argument("--memory-budget-gb", type=float)
     preprocess_sessions.add_argument("--memory-reserve-gb", type=float)
     preprocess_sessions.add_argument("--applywarp-memory-gb", type=float)
+    preprocess_sessions.add_argument("--mri-convert-memory-gb", type=float)
     preprocess_sessions.add_argument("--fail-fast", action="store_true")
     preprocess_sessions.add_argument(
         "--retry-failed",

@@ -20,6 +20,8 @@ from fmri_pipeline.stages import (
     glmsingle,
     mask_betas,
     preprocess_func,
+    preprocess_run,
+    preprocess_run_epi_output_paths,
     project_func_surface,
     validate_design,
     validate_image_output,
@@ -641,6 +643,122 @@ def test_preprocess_func_limits_parallel_runs_and_preserves_commands(tmp_path: P
     assert report["registration_reused"] is True
     assert len(report["runs"]) == 7
     assert report_path in outputs
+
+
+@pytest.mark.parametrize("timing_mode", ["from_bids", "fixed"])
+def test_later_preprocess_phases_preserve_epi_ready_outputs(
+    tmp_path: Path, timing_mode: str
+):
+    data = minimal_config(tmp_path)
+    bids_session = (
+        Path(data["outputs"]["bids_dir"]) / "sub-01" / "ses-01"
+    )
+    anat = bids_session / "anat"
+    fmap = bids_session / "fmap"
+    func = bids_session / "func"
+    for directory in (anat, fmap, func):
+        directory.mkdir(parents=True)
+    t1 = anat / "sub-01_ses-01_T1w.nii.gz"
+    magnitude = fmap / "sub-01_ses-01_magnitude1.nii.gz"
+    bold = func / "sub-01_ses-01_task-visual_run-01_bold.nii.gz"
+    for path in (t1, magnitude, bold):
+        path.write_bytes(b"input")
+    bold.with_name(bold.name[:-7] + ".json").write_text(
+        json.dumps(
+            {
+                "RepetitionTime": 1.5,
+                "SliceTiming": [0.0, 0.75],
+                "EffectiveEchoSpacing": 0.000275003,
+                "PhaseEncodingDirection": "j-",
+            }
+        ),
+        encoding="utf-8",
+    )
+    anat_fieldmap = (
+        Path(data["outputs"]["preproc_dir"])
+        / "sub-01"
+        / "ses-01"
+        / "anat_fieldmap"
+    )
+    anat_fieldmap.mkdir(parents=True)
+    for name in (
+        "T1_brain.nii.gz",
+        "T1_wmseg.nii.gz",
+        "fmap_mag_brain.nii.gz",
+        "fmap_rads.nii.gz",
+    ):
+        (anat_fieldmap / name).write_bytes(b"input")
+    if timing_mode == "fixed":
+        fixed = tmp_path / "fixed_slice_timing.txt"
+        fixed.write_text("0.0\n0.5\n", encoding="utf-8")
+        data["preprocessing"]["slice_timing"] = {
+            "mode": "fixed_file",
+            "path": str(fixed),
+        }
+
+    class Runner:
+        def __init__(self):
+            self.calls = []
+
+        @staticmethod
+        def _write(path):
+            output = Path(path)
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(b"output")
+
+        def run(self, command):
+            command = [str(value) for value in command]
+            self.calls.append(command[0])
+            if command[0] == "slicetimer":
+                self._write(command[command.index("-o") + 1])
+            elif command[0] == "mcflirt":
+                output = command[command.index("-out") + 1]
+                self._write(output)
+                self._write(output + ".par")
+                self._write(output + "_mean_reg.nii.gz")
+            elif command[0] == "epi_reg":
+                prefix = next(
+                    item.split("=", 1)[1]
+                    for item in command
+                    if item.startswith("--out=")
+                )
+                self._write(prefix + "_warp.nii.gz")
+                self._write(prefix + "_1vol.nii.gz")
+            elif command[0] == "applywarp":
+                self._write(command[command.index("-o") + 1])
+            elif command[0] == "mri_convert":
+                self._write(command[-1])
+            else:
+                raise AssertionError(f"unexpected command: {command[0]}")
+
+    runner = Runner()
+    context = StageContext(
+        PipelineConfig.from_dict(data), runner, None, "phase-ownership"
+    )
+    preprocess_run(context, "01", bold, runner=runner, phase="epi_ready")
+    epi_outputs = preprocess_run_epi_output_paths(context, "01")
+    before = {
+        path: (path.stat().st_size, path.stat().st_mtime_ns, path.read_bytes())
+        for path in epi_outputs
+    }
+
+    time.sleep(0.002)
+    preprocess_run(context, "01", bold, runner=runner, phase="applywarp")
+    time.sleep(0.002)
+    preprocess_run(context, "01", bold, runner=runner, phase="downsample")
+
+    after = {
+        path: (path.stat().st_size, path.stat().st_mtime_ns, path.read_bytes())
+        for path in epi_outputs
+    }
+    assert after == before
+    assert runner.calls == [
+        "slicetimer",
+        "mcflirt",
+        "epi_reg",
+        "applywarp",
+        "mri_convert",
+    ]
 
 
 def test_project_func_surface_omits_unused_smoothed_files(tmp_path: Path):

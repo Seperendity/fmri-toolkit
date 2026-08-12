@@ -305,6 +305,74 @@ def _write_registration(task) -> dict:
     }
 
 
+def test_mri_convert_memory_override_is_frozen_in_plan(tmp_path: Path):
+    batch = _batch(tmp_path, run_counts=(1, 1))
+    report = run_preprocess_sessions(
+        batch,
+        skip_prepare=True,
+        mri_convert_memory_gb=24,
+        system_resources=_system(),
+        run_worker=_write_run_outputs,
+        registration_worker=_write_registration,
+    )
+
+    assert report["valid"] is True, report
+    assert report["resources"]["limits"]["mri_convert_memory_gb"] == 24.0
+    plan = json.loads(
+        batch.with_name("batch_preprocess_plan.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert plan["resources"]["cli_overrides"]["mri_convert_memory_gb"] == 24
+    downsample = [
+        task
+        for task in plan["tasks"]
+        if task["task_type"] == "preprocess_run_downsample"
+    ]
+    assert downsample
+    assert all(
+        task["resource_policy"]["memory_gb"] == 24.0
+        for task in downsample
+    )
+
+
+def test_report_invalid_when_observed_memory_exceeds_reservation(
+    tmp_path: Path, monkeypatch
+):
+    batch = _batch(tmp_path, run_counts=(1, 1))
+
+    def overcommitted_summary(_self):
+        return {
+            "samples": 1,
+            "peak_rss_bytes": 2 * 1024 ** 3,
+            "peak_rss_gb": 2.0,
+            "peak_rss_by_command_bytes": {
+                "mri_convert": 2 * 1024 ** 3,
+            },
+        }
+
+    monkeypatch.setattr(
+        preprocess_batch_module.TelemetryWriter,
+        "summary",
+        overcommitted_summary,
+    )
+    report = run_preprocess_sessions(
+        batch,
+        skip_prepare=True,
+        system_resources=_system(),
+        run_worker=_write_run_outputs,
+        registration_worker=_write_registration,
+    )
+
+    assert report["status"] == "completed"
+    assert report["valid"] is False
+    assert report["resource_contract"]["valid"] is False
+    check = report["resource_contract"]["commands"]["mri_convert"]
+    assert check["reserved_memory_gb"] == 1.0
+    assert check["observed_peak_rss_gb"] == 2.0
+    assert check["within_reservation"] is False
+
+
 def test_cross_session_queue_rolls_refills_and_resumes(
     tmp_path: Path, monkeypatch
 ):

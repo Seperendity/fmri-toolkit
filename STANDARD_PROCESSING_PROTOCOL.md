@@ -193,7 +193,7 @@ max_run_workers: 10
 max_heavy_workers: 10
 max_io_workers: 6
 applywarp_memory_gb: 48.0
-mri_convert_memory_gb: 8.0
+mri_convert_memory_gb: 24.0
 memory_budget_gb: 600.0
 memory_reserve_gb: 300.0
 glm_session_workers: 2

@@ -128,6 +128,7 @@ def test_batch_plan_orders_sessions_reuses_t1_and_allows_pending_design(tmp_path
     batch = yaml.safe_load(batch_path.read_text())
     assert [item["session"] for item in batch["sessions"]] == ["ses-01", "ses-02"]
     assert batch["anatomy_session"] == "ses-01"
+    assert batch["batch_execution"]["mri_convert_memory_gb"] == 24.0
     assert batch_path.with_name("batch_manifest.tsv").is_file()
 
     first = PipelineConfig.from_file(batch["sessions"][0]["config"])
