@@ -1,10 +1,12 @@
 """Tests for the visual QC agent (no network: _chat is stubbed)."""
 
 import json
+import socket
 from pathlib import Path
 
 import pytest
 
+from fmri_pipeline.agents import qc_agent as qc_agent_module
 from fmri_pipeline.agents import qc_prompt
 from fmri_pipeline.agents.qc_agent import (
     QwenVisualAgent,
@@ -118,6 +120,59 @@ def test_agent_reports_missing_images_as_not_available(tmp_path):
         assert finding.verdict is CheckpointVerdict.NOT_AVAILABLE
 
 
+def test_agent_degrades_read_timeout_to_error_finding(tmp_path, monkeypatch):
+    """A read timeout must become an ERROR finding, not crash judging."""
+
+    _make_reportlets(tmp_path)
+
+    def timed_out(request, timeout):
+        raise socket.timeout("timed out")
+
+    monkeypatch.setattr(qc_agent_module.urllib.request, "urlopen", timed_out)
+    agent = QwenVisualAgent(api_key=None, max_retries=0)
+    findings = agent(_context(tmp_path))
+    assert len(findings) == 2
+    for finding in findings:
+        assert finding.verdict is CheckpointVerdict.ERROR
+        assert "judge failed after 1 attempts" in (finding.reason or "")
+        assert "timed out" in (finding.reason or "")
+
+
+def test_agent_concurrency_preserves_order_and_results(tmp_path):
+    _make_reportlets(tmp_path)
+    responses = {
+        "t1_extraction": {
+            "verdict": "PASS",
+            "confidence": 0.85,
+            "reason": "clean extraction",
+        },
+        "bold_to_t1": {
+            "verdict": "REVIEW",
+            "confidence": 0.76,
+            "reason": "possible misalignment",
+        },
+    }
+
+    class StubAgent(QwenVisualAgent):
+        def _chat(self, messages):
+            text = messages[1]["content"][0]["text"]
+            checkpoint = (
+                "t1_extraction" if "brain extraction" in text else "bold_to_t1"
+            )
+            return json.dumps(responses[checkpoint])
+
+    serial = StubAgent(api_key=None)
+    parallel = StubAgent(api_key=None, concurrency=4)
+
+    serial_findings = serial(_context(tmp_path))
+    parallel_findings = parallel(_context(tmp_path))
+    assert [item.checkpoint for item in parallel_findings] == [
+        item.checkpoint for item in serial_findings
+    ]
+    for left, right in zip(parallel_findings, serial_findings):
+        assert left.to_dict() == right.to_dict()
+
+
 def test_agent_retries_then_errors_on_garbage(tmp_path):
     _make_reportlets(tmp_path)
     calls = {"count": 0}
@@ -209,8 +264,10 @@ def test_factory_reads_api_key_file(tmp_path):
         "model": "qwen3.8-27b",
         "api_key_file": str(key_file),
         "checkpoints": ["bold_to_t1"],
+        "concurrency": 3,
     }
     agent = build_visual_agent_from_config(config)
     assert agent.api_key == "secret-key"
     assert agent.base_url == "http://127.0.0.1:9999/v1"
     assert agent.checkpoints == ["bold_to_t1"]
+    assert agent.concurrency == 3

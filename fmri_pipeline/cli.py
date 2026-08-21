@@ -58,6 +58,7 @@ from .plans import (
 )
 from .preprocess_batch import run_preprocess_sessions
 from .qc import write_preprocessing_qc_report
+from .qc.decision import ANOMALY_Z_THRESHOLD
 from .qc.judge import judge_session
 from .qc.review import export_records_csv, label_run, review_status, write_review_html
 from .reference_validation import validate_preprocessing_reference
@@ -1065,6 +1066,7 @@ def _qc_judge(args: argparse.Namespace) -> int:
     qc_judge_config = config.data.get("qc_judge", {}) or {}
     thresholds = qc_judge_config.get("thresholds") or {}
     min_group = qc_judge_config.get("min_anomaly_group_size", 5)
+    z_threshold = qc_judge_config.get("anomaly_z_threshold", ANOMALY_Z_THRESHOLD)
     visual_config = qc_judge_config.get("visual", {}) or {}
 
     visual_agent = None
@@ -1084,6 +1086,7 @@ def _qc_judge(args: argparse.Namespace) -> int:
         thresholds=thresholds,
         visual_agent=visual_agent,
         min_anomaly_group_size=int(min_group),
+        anomaly_z_threshold=float(z_threshold),
     )
     counts = summary.counts()
     total = len(summary.records)

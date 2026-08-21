@@ -210,6 +210,33 @@ def test_judge_flags_missing_preproc_output_as_fail(tmp_path):
     assert by_run["05"].verdict is Verdict.FAIL
 
 
+def test_judge_honors_custom_anomaly_z_threshold(tmp_path):
+    """qc_judge.anomaly_z_threshold must reach the anomaly detector."""
+
+    fd_by_run = {f"{index:02d}": 0.08 for index in range(1, 7)}
+    data = minimal_config(tmp_path, runs=list(fd_by_run))
+    data = _seed_dataset(tmp_path, data, fd_by_run)
+    config = PipelineConfig.from_dict(data)
+
+    baseline = judge_session(config, skip_visual=True)
+    by_baseline = {record.run: record for record in baseline.records}
+    assert by_baseline["01"].verdict is Verdict.PASS
+
+    # Any threshold below zero flags every finite metric (robust z >= 0),
+    # so run 01 flips PASS -> REVIEW purely through this setting.
+    summary = judge_session(
+        config, skip_visual=True, force=True, anomaly_z_threshold=-1.0
+    )
+    by_run = {record.run: record for record in summary.records}
+    assert (
+        by_run["01"].provenance["anomaly_z_threshold"] == -1.0
+    )
+    assert by_run["01"].verdict is Verdict.REVIEW
+    assert any(
+        "relative outlier" in reason for reason in by_run["01"].reasons
+    )
+
+
 def test_judge_with_visual_agent_injection(tmp_path):
     from fmri_pipeline.qc.decision import CheckpointVerdict, VisualFinding
 

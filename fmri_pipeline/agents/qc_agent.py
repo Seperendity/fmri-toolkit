@@ -14,6 +14,7 @@ import json
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional
 
@@ -46,6 +47,7 @@ class QwenVisualAgent:
         max_retries: int = DEFAULT_MAX_RETRIES,
         checkpoints: Optional[List[str]] = None,
         seed: int = DEFAULT_SEED,
+        concurrency: int = 1,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model_name = model
@@ -54,6 +56,7 @@ class QwenVisualAgent:
         self.max_retries = int(max_retries)
         self.checkpoints = list(checkpoints or qc_prompt.CHECKPOINTS)
         self.seed = seed
+        self.concurrency = max(1, int(concurrency))
         # Cache for session-level checkpoints, keyed by checkpoint and the
         # content hash of the judged images.
         self._session_cache: Dict[str, VisualFinding] = {}
@@ -67,26 +70,21 @@ class QwenVisualAgent:
         reportlet_dir = Path(context["reportlet_dir"])
         metrics = context.get("metrics") or {}
 
-        findings: List[VisualFinding] = []
-        for checkpoint in self.checkpoints:
+        def evaluate(checkpoint: str) -> VisualFinding:
             image_paths = qc_prompt.resolve_checkpoint_images(
                 checkpoint, reportlet_dir, run
             )
             if not image_paths:
-                findings.append(
-                    VisualFinding(
-                        checkpoint=checkpoint,
-                        verdict=CheckpointVerdict.NOT_AVAILABLE,
-                        reason="no QC image found for this checkpoint",
-                        model=self.model_name,
-                    )
+                return VisualFinding(
+                    checkpoint=checkpoint,
+                    verdict=CheckpointVerdict.NOT_AVAILABLE,
+                    reason="no QC image found for this checkpoint",
+                    model=self.model_name,
                 )
-                continue
             if checkpoint in SESSION_LEVEL_CHECKPOINTS:
                 cached = self._cached_finding(checkpoint, image_paths)
                 if cached is not None:
-                    findings.append(cached)
-                    continue
+                    return cached
             finding = self._judge_checkpoint(
                 checkpoint,
                 subject=subject,
@@ -97,8 +95,14 @@ class QwenVisualAgent:
             )
             if checkpoint in SESSION_LEVEL_CHECKPOINTS:
                 self._store_in_cache(checkpoint, image_paths, finding)
-            findings.append(finding)
-        return findings
+            return finding
+
+        if self.concurrency <= 1 or len(self.checkpoints) <= 1:
+            return [evaluate(checkpoint) for checkpoint in self.checkpoints]
+        # Findings order must stay aligned with self.checkpoints regardless
+        # of concurrency; ThreadPoolExecutor.map preserves input order.
+        with ThreadPoolExecutor(max_workers=self.concurrency) as pool:
+            return list(pool.map(evaluate, self.checkpoints))
 
     # -- internals ------------------------------------------------------
 
@@ -215,6 +219,12 @@ class QwenVisualAgent:
             raise RuntimeError(f"vLLM HTTP {error.code}: {detail}") from error
         except urllib.error.URLError as error:
             raise RuntimeError(f"vLLM unreachable: {error.reason}") from error
+        except OSError as error:
+            # Read timeouts surface as socket.timeout, which is an OSError
+            # but not a URLError (on Python < 3.10); letting it escape would
+            # crash the whole judging session instead of degrading this
+            # checkpoint to an ERROR finding for human review.
+            raise RuntimeError(f"vLLM connection failed: {error}") from error
         try:
             message = body["choices"][0]["message"]
         except (KeyError, IndexError, TypeError) as error:
@@ -245,4 +255,5 @@ def build_visual_agent_from_config(visual_config: Mapping[str, Any]) -> QwenVisu
         max_retries=int(visual_config.get("max_retries", DEFAULT_MAX_RETRIES)),
         checkpoints=list(checkpoints) if checkpoints else None,
         seed=int(visual_config.get("seed", DEFAULT_SEED)),
+        concurrency=int(visual_config.get("concurrency", 1)),
     )

@@ -221,7 +221,7 @@ def _render_record_section(
     ) or "<li>none</li>"
     label_command = (
         f"fmri-agent qc-label --config PIPELINE.yaml --run {record.run} "
-        f"--label pass|fail --reviewer YOUR_NAME"
+        f"--label pass|fail|uncertain --reviewer YOUR_NAME"
     )
     images_html = ""
     for image in _record_images(config, record):

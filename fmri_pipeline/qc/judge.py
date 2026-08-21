@@ -143,6 +143,7 @@ def judge_session(
     thresholds: Optional[Mapping[str, float]] = None,
     visual_agent: Optional[VisualAgent] = None,
     min_anomaly_group_size: int = 5,
+    anomaly_z_threshold: float = ANOMALY_Z_THRESHOLD,
 ) -> JudgeSummary:
     """Judge every configured run of one session and persist QCRecords."""
 
@@ -170,7 +171,7 @@ def judge_session(
         "fmri_toolkit_version": _package_version(),
         "git_commit": _git_commit(),
         "thresholds": dict(effective_thresholds),
-        "anomaly_z_threshold": ANOMALY_Z_THRESHOLD,
+        "anomaly_z_threshold": float(anomaly_z_threshold),
         "min_anomaly_group_size": int(min_anomaly_group_size),
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "model": getattr(visual_agent, "model_name", None),
@@ -225,6 +226,7 @@ def judge_session(
     anomalies = detect_session_anomalies(
         quantitative,
         min_group_size=min_anomaly_group_size,
+        z_threshold=float(anomaly_z_threshold),
     )
 
     records: List[QCRecord] = []
