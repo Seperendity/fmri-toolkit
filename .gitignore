@@ -31,7 +31,7 @@ tmp_dcm2bids/
 # Generated reports, manifests and execution records
 /*_REPORT.md
 reports/
-qc/
+/qc/
 *_validation.json
 *_report.json
 *_report.html

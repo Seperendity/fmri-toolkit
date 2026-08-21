@@ -107,6 +107,15 @@ REQUIRED_SECTION_FIELDS = {
     "review": {"parameters", "notes", "candidates"},
 }
 
+OPTIONAL_SECTIONS = {
+    "qc_judge": {
+        "thresholds",
+        "min_anomaly_group_size",
+        "anomaly_z_threshold",
+        "visual",
+    },
+}
+
 SECTION_FIELDS = {
     "dataset": {"id", "input_type", "root", "additional_sources", "authors"},
     "outputs": {
@@ -164,6 +173,7 @@ SECTION_FIELDS = {
         "freesurfer_home",
     },
     "review": {"parameters", "notes", "candidates"},
+    **OPTIONAL_SECTIONS,
 }
 
 ALLOWED_PARAMETER_STATES = {
@@ -297,7 +307,11 @@ class PipelineConfig:
         return self.data["glm"]["design"].get("provider") == "pending"
 
     def validate_schema(self) -> None:
-        allowed_top = REQUIRED_SECTIONS | {"schema_version", "overrides"}
+        allowed_top = (
+            REQUIRED_SECTIONS
+            | set(OPTIONAL_SECTIONS)
+            | {"schema_version", "overrides"}
+        )
         unknown_top = sorted(set(self.data) - allowed_top)
         if unknown_top:
             raise ConfigError(f"unknown top-level fields: {', '.join(unknown_top)}")
@@ -309,6 +323,8 @@ class PipelineConfig:
 
         for section, allowed in SECTION_FIELDS.items():
             value = self.data.get(section)
+            if value is None and section not in REQUIRED_SECTIONS:
+                continue
             if not isinstance(value, dict):
                 raise ConfigError(f"{section} must be a mapping")
             unknown = sorted(set(value) - allowed)
@@ -678,6 +694,59 @@ class PipelineConfig:
                 raise ConfigError(f"invalid status for {pointer}: {state!r}")
             if not item.get("source"):
                 raise ConfigError(f"review parameter {pointer} is missing source")
+
+        qc_judge = self.data.get("qc_judge")
+        if qc_judge is not None:
+            judge_thresholds = qc_judge.get("thresholds", {})
+            if not isinstance(judge_thresholds, dict) or any(
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                or not math.isfinite(float(value))
+                for value in judge_thresholds.values()
+            ):
+                raise ConfigError(
+                    "qc_judge.thresholds must map threshold names to finite numbers"
+                )
+            group_size = qc_judge.get("min_anomaly_group_size", 5)
+            if (
+                not isinstance(group_size, int)
+                or isinstance(group_size, bool)
+                or group_size < 2
+            ):
+                raise ConfigError(
+                    "qc_judge.min_anomaly_group_size must be an integer >= 2"
+                )
+            z_threshold = qc_judge.get("anomaly_z_threshold", 3.0)
+            if (
+                not isinstance(z_threshold, (int, float))
+                or isinstance(z_threshold, bool)
+                or not math.isfinite(float(z_threshold))
+                or z_threshold <= 0
+            ):
+                raise ConfigError(
+                    "qc_judge.anomaly_z_threshold must be a positive finite number"
+                )
+            visual = qc_judge.get("visual", {})
+            if not isinstance(visual, dict):
+                raise ConfigError("qc_judge.visual must be a mapping")
+            unknown_visual = sorted(
+                set(visual)
+                - {
+                    "enabled",
+                    "base_url",
+                    "model",
+                    "api_key_file",
+                    "timeout_seconds",
+                    "max_retries",
+                    "concurrency",
+                    "checkpoints",
+                }
+            )
+            if unknown_visual:
+                raise ConfigError(
+                    "unknown fields in qc_judge.visual: "
+                    + ", ".join(unknown_visual)
+                )
 
         overrides = self.data.get("overrides", [])
         if not isinstance(overrides, list):

@@ -58,6 +58,7 @@ from .plans import (
 )
 from .preprocess_batch import run_preprocess_sessions
 from .qc import write_preprocessing_qc_report
+from .qc.judge import judge_session
 from .reference_validation import validate_preprocessing_reference
 from .runtime import DEFAULT_BATCH_EXECUTION, atomic_write_json
 from .stages import StageContext, preprocess_func, validate_design
@@ -1058,6 +1059,53 @@ def _qc_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _qc_judge(args: argparse.Namespace) -> int:
+    config = PipelineConfig.from_file(args.config)
+    qc_judge_config = config.data.get("qc_judge", {}) or {}
+    thresholds = qc_judge_config.get("thresholds") or {}
+    min_group = qc_judge_config.get("min_anomaly_group_size", 5)
+    visual_config = qc_judge_config.get("visual", {}) or {}
+
+    visual_agent = None
+    skip_visual = bool(args.skip_visual) or not visual_config.get("enabled")
+    if not skip_visual:
+        from .agents.qc_agent import build_visual_agent_from_config
+
+        visual_agent = build_visual_agent_from_config(visual_config)
+
+    summary = judge_session(
+        config,
+        runs=args.runs,
+        skip_visual=skip_visual,
+        force=bool(args.force),
+        thresholds=thresholds,
+        visual_agent=visual_agent,
+        min_anomaly_group_size=int(min_group),
+    )
+    counts = summary.counts()
+    total = len(summary.records)
+    print(
+        json.dumps(
+            {
+                "subject": summary.subject,
+                "session": summary.session,
+                "runs": total,
+                "verdicts": counts,
+                "review_or_fail": [
+                    f"{record.run}:{record.verdict.value}"
+                    for record in sorted(summary.records, key=lambda item: item.run)
+                    if record.verdict.value != "PASS"
+                ],
+                "output_dir": str(summary.output_dir),
+                "summary_csv": str(summary.output_dir / "qc_judge_summary.csv"),
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
 def _verify_reference(args: argparse.Namespace) -> int:
     config = PipelineConfig.from_file(args.config)
     report = validate_preprocessing_reference(
@@ -1354,6 +1402,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="configured run labels to include, for example 01 02",
     )
     qc.set_defaults(handler=_qc_report)
+
+    qc_judge = subparsers.add_parser(
+        "qc-judge",
+        help="run automated QC judging (metrics + anomaly + optional visual agent)",
+    )
+    qc_judge.add_argument("--config", required=True)
+    qc_judge.add_argument(
+        "--runs",
+        nargs="+",
+        help="configured run labels to judge, for example 01 02 (default: all)",
+    )
+    qc_judge.add_argument(
+        "--skip-visual",
+        action="store_true",
+        help="skip the visual QC agent; judge on quantitative metrics only",
+    )
+    qc_judge.add_argument(
+        "--force",
+        action="store_true",
+        help="re-judge runs that already have QC records (human labels kept)",
+    )
+    qc_judge.set_defaults(handler=_qc_judge)
+
 
     verify_reference = subparsers.add_parser(
         "verify-reference",
