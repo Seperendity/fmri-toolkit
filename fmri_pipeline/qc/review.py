@@ -1,0 +1,348 @@
+"""Human review loop: labeling, review page generation, benchmark export.
+
+The automated judge only screens runs; this module closes the loop:
+
+- :func:`label_run` writes the final human verdict into a QCRecord;
+- :func:`write_review_html` renders a self-contained HTML page listing the
+  runs that need attention (FAIL first, then REVIEW), with metrics,
+  agent findings, and embedded QC images;
+- :func:`export_records_csv` flattens all records into one CSV for
+  benchmark analyses (detection rate, false-PASS rate, agreement).
+"""
+
+from __future__ import annotations
+
+import base64
+import csv
+import html
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from .decision import QCRecord, Verdict
+from .judge import JUDGE_DIRNAME
+
+ALLOWED_LABELS = ("pass", "fail", "uncertain")
+
+_VERDICT_ORDER = {Verdict.FAIL: 0, Verdict.REVIEW: 1, Verdict.PASS: 2}
+
+_BADGE = {
+    "PASS": "#1b7f3b",
+    "REVIEW": "#b8860b",
+    "FAIL": "#c0392b",
+}
+
+
+def _judge_dir(config: Any) -> Path:
+    qc_dir = Path(config.data["outputs"]["qc_dir"]).expanduser().resolve()
+    return qc_dir / JUDGE_DIRNAME
+
+
+def load_records(config: Any) -> List[QCRecord]:
+    judge_dir = _judge_dir(config)
+    if not judge_dir.exists():
+        raise FileNotFoundError(
+            f"no QC records found; run fmri-agent qc-judge first: {judge_dir}"
+        )
+    records = []
+    for path in sorted(judge_dir.glob("run-*.json")):
+        records.append(QCRecord.load(path))
+    return records
+
+
+def label_run(
+    config: Any,
+    *,
+    run: str,
+    label: str,
+    reviewer: str,
+    note: Optional[str] = None,
+) -> QCRecord:
+    """Write the human verdict for one run into its QCRecord (atomic)."""
+
+    normalized = label.strip().lower()
+    if normalized not in ALLOWED_LABELS:
+        raise ValueError(
+            f"label must be one of {', '.join(ALLOWED_LABELS)}; got {label!r}"
+        )
+    if not reviewer.strip():
+        raise ValueError("reviewer name is required for provenance")
+    judge_dir = _judge_dir(config)
+    record_path = judge_dir / f"run-{run}.json"
+    if not record_path.exists():
+        raise FileNotFoundError(f"no QC record for run {run}: {record_path}")
+    record = QCRecord.load(record_path)
+    record.human_label = normalized
+    record.human_reviewer = reviewer.strip()
+    record.human_note = note.strip() if note else None
+    record.human_timestamp_utc = datetime.now(timezone.utc).isoformat()
+    record.save(record_path)
+    return record
+
+
+def export_records_csv(config: Any, output: Optional[Path] = None) -> Path:
+    """Flatten every QCRecord into one CSV row per run."""
+
+    records = load_records(config)
+    judge_dir = _judge_dir(config)
+    destination = Path(output) if output else judge_dir / "qc_export.csv"
+    fieldnames = [
+        "subject",
+        "session",
+        "run",
+        "verdict",
+        "mean_fd_mm",
+        "fd_above_reference_percent",
+        "stddvars_above_threshold_percent",
+        "median_std_dvars",
+        "anomaly_flags",
+        "visual_verdicts",
+        "visual_confidences",
+        "reasons",
+        "human_label",
+        "human_reviewer",
+        "human_note",
+        "model",
+        "git_commit",
+        "judged_at",
+    ]
+    with destination.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        for record in sorted(records, key=lambda item: (item.session, item.run)):
+            flags = [
+                name
+                for name, flagged in record.anomaly.get("flags", {}).items()
+                if flagged
+            ]
+            writer.writerow(
+                {
+                    "subject": record.subject,
+                    "session": record.session,
+                    "run": record.run,
+                    "verdict": record.verdict.value,
+                    "mean_fd_mm": record.metrics.get("mean_fd_mm"),
+                    "fd_above_reference_percent": record.metrics.get(
+                        "fd_above_reference_percent"
+                    ),
+                    "stddvars_above_threshold_percent": record.metrics.get(
+                        "stddvars_above_threshold_percent"
+                    ),
+                    "median_std_dvars": record.metrics.get("median_std_dvars"),
+                    "anomaly_flags": ";".join(flags),
+                    "visual_verdicts": ";".join(
+                        f"{item.checkpoint}:{item.verdict.value}"
+                        for item in record.visual
+                    ),
+                    "visual_confidences": ";".join(
+                        f"{item.checkpoint}:{item.confidence}"
+                        for item in record.visual
+                        if item.confidence is not None
+                    ),
+                    "reasons": " | ".join(record.reasons),
+                    "human_label": record.human_label or "",
+                    "human_reviewer": record.human_reviewer or "",
+                    "human_note": record.human_note or "",
+                    "model": record.provenance.get("model") or "",
+                    "git_commit": record.provenance.get("git_commit") or "",
+                    "judged_at": record.provenance.get("timestamp_utc") or "",
+                }
+            )
+    return destination
+
+
+def _embed_image(path: Path) -> Optional[str]:
+    if not path.exists():
+        return None
+    suffix = path.suffix.lower().lstrip(".")
+    mime = {"png": "image/png", "svg": "image/svg+xml"}.get(suffix)
+    if mime is None:
+        return None
+    encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{encoded}"
+
+
+def _record_images(config: Any, record: QCRecord) -> List[Dict[str, str]]:
+    reportlet_dir = (
+        Path(config.data["outputs"]["qc_dir"]).expanduser().resolve()
+        / "reportlets"
+        / record.subject
+        / record.session
+    )
+    names: List[str] = []
+    for finding in record.visual:
+        names.extend(finding.images)
+    if not names:
+        # Quantitative-only records still show the session-level images.
+        names = ["anat-brain-extraction.png"]
+        moving = f"run-{record.run}-bold-to-t1-moving.png"
+        fixed = f"run-{record.run}-bold-to-t1-fixed.png"
+        names.extend([fixed, moving])
+    rendered = []
+    seen = set()
+    for name in names:
+        if name in seen:
+            continue
+        seen.add(name)
+        data_url = _embed_image(reportlet_dir / name)
+        if data_url:
+            rendered.append({"name": name, "data_url": data_url})
+    return rendered
+
+
+def _render_record_section(
+    config: Any, record: QCRecord, include_pass: bool
+) -> str:
+    badge_color = _BADGE.get(record.verdict.value, "#555555")
+    human = record.human_label or "unlabeled"
+    metric_rows = "".join(
+        f"<tr><td>{html.escape(str(name))}</td>"
+        f"<td>{html.escape(str(value))}</td></tr>"
+        for name, value in sorted(record.metrics.items())
+        if value is not None and not isinstance(value, (dict, list))
+    )
+    findings_html = ""
+    for finding in record.visual:
+        color = _BADGE.get(finding.verdict.value, "#555555")
+        confidence = (
+            f"{finding.confidence:.2f}"
+            if finding.confidence is not None
+            else "n/a"
+        )
+        findings_html += (
+            f'<div class="finding"><span class="pill" '
+            f'style="background:{color}">{finding.checkpoint}: '
+            f"{finding.verdict.value}</span> "
+            f"confidence {confidence}"
+            f"<div class=\"reason\">{html.escape(finding.reason or '')}</div></div>"
+        )
+    reasons_html = "".join(
+        f"<li>{html.escape(reason)}</li>" for reason in record.reasons
+    ) or "<li>none</li>"
+    label_command = (
+        f"fmri-agent qc-label --config PIPELINE.yaml --run {record.run} "
+        f"--label pass|fail --reviewer YOUR_NAME"
+    )
+    images_html = ""
+    for image in _record_images(config, record):
+        images_html += (
+            f'<figure><img src="{image["data_url"]}" loading="lazy" />'
+            f"<figcaption>{html.escape(image['name'])}</figcaption></figure>"
+        )
+    note_line = (
+        f'<p class="note">human note: {html.escape(record.human_note)}</p>'
+        if record.human_note
+        else ""
+    )
+    return f"""
+<section class="record verdict-{record.verdict.value.lower()}">
+  <header>
+    <h3>run {html.escape(record.run)}
+      <span class="pill" style="background:{badge_color}">{record.verdict.value}</span>
+      <span class="human">human: {html.escape(human)}</span>
+    </h3>
+  </header>
+  <div class="columns">
+    <div class="col">
+      <table class="metrics">{metric_rows}</table>
+      <h4>System reasons</h4><ul>{reasons_html}</ul>
+      {findings_html}
+      {note_line}
+      <pre class="cmd">{html.escape(label_command)}</pre>
+    </div>
+    <div class="col images">{images_html}</div>
+  </div>
+</section>"""
+
+
+def write_review_html(
+    config: Any, *, include_pass: bool = False, output: Optional[Path] = None
+) -> Path:
+    """Render the self-contained human-review page."""
+
+    records = load_records(config)
+    if not records:
+        raise ValueError("no QC records to render")
+    records.sort(key=lambda item: (_VERDICT_ORDER[item.verdict], item.run))
+    counts: Dict[str, int] = {}
+    labeled = 0
+    for record in records:
+        counts[record.verdict.value] = counts.get(record.verdict.value, 0) + 1
+        if record.human_label:
+            labeled += 1
+    sections = []
+    for record in records:
+        if record.verdict is Verdict.PASS and not include_pass:
+            continue
+        sections.append(_render_record_section(config, record, include_pass))
+    subject = records[0].subject
+    session = records[0].session
+    summary_line = ", ".join(
+        f"{counts[name]} {name}" for name in ("PASS", "REVIEW", "FAIL")
+        if counts.get(name)
+    )
+    progress = f"{labeled}/{len(records)} labeled"
+    document = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>QC human review - {html.escape(subject)} {html.escape(session)}</title>
+<style>
+body{{font-family:-apple-system,'Segoe UI',sans-serif;margin:0;background:#f5f6f8;color:#222}}
+header.page{{background:#1a2733;color:#fff;padding:1.2rem 1.6rem}}
+header.page h1{{margin:0;font-size:1.25rem}}
+header.page p{{margin:.35rem 0 0;color:#b8c4cf;font-size:.9rem}}
+.record{{background:#fff;margin:1rem 1.6rem;border-radius:10px;
+ box-shadow:0 1px 3px rgba(0,0,0,.12);overflow:hidden}}
+.record header{{padding:.7rem 1.2rem;border-bottom:1px solid #eee}}
+.record h3{{margin:0;font-size:1.05rem;display:flex;gap:.8rem;align-items:center}}
+.pill{{color:#fff;border-radius:999px;padding:.15rem .65rem;font-size:.75rem;
+ font-weight:600;letter-spacing:.03em}}
+.human{{font-size:.8rem;color:#666;font-weight:400}}
+.columns{{display:grid;grid-template-columns:minmax(280px,420px) 1fr;gap:1rem;
+ padding:1rem 1.2rem}}
+@media(max-width:900px){{.columns{{grid-template-columns:1fr}}}}
+table.metrics{{border-collapse:collapse;font-size:.82rem;width:100%}}
+table.metrics td{{padding:.18rem .5rem;border-bottom:1px solid #f0f0f0}}
+table.metrics td:first-child{{color:#666}}
+.finding{{margin:.5rem 0;font-size:.85rem}}
+.reason{{color:#555;margin-top:.15rem}}
+ul{{margin:.3rem 0;padding-left:1.2rem;font-size:.85rem}}
+.note{{font-size:.85rem;color:#1b7f3b}}
+.cmd{{background:#eef1f4;border-radius:6px;padding:.5rem .7rem;font-size:.72rem;
+ overflow-x:auto;white-space:pre-wrap}}
+.images{{display:flex;flex-wrap:wrap;gap:.8rem;align-content:flex-start}}
+figure{{margin:0;max-width:100%}}
+figure img{{max-width:100%;max-height:520px;border:1px solid #ddd;border-radius:6px}}
+figcaption{{font-size:.7rem;color:#777;margin-top:.2rem}}
+</style></head><body>
+<header class="page"><h1>QC human review &mdash; {html.escape(subject)} /
+ {html.escape(session)}</h1>
+<p>{summary_line} &middot; {progress} &middot; order: FAIL first, then REVIEW</p>
+</header>
+{''.join(sections)}
+</body></html>"""
+    destination = Path(output) if output else _judge_dir(config) / "human_review.html"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_suffix(destination.suffix + ".tmp")
+    temporary.write_text(document, encoding="utf-8")
+    temporary.replace(destination)
+    return destination
+
+
+def review_status(config: Any) -> Dict[str, Any]:
+    """Machine-readable overview of pending human work."""
+
+    records = load_records(config)
+    pending = [
+        {"run": record.run, "verdict": record.verdict.value,
+         "reasons": record.reasons}
+        for record in records
+        if record.verdict is not Verdict.PASS and not record.human_label
+    ]
+    counts: Dict[str, int] = {}
+    for record in records:
+        counts[record.verdict.value] = counts.get(record.verdict.value, 0) + 1
+    return {
+        "total": len(records),
+        "verdicts": counts,
+        "pending_human_review": pending,
+    }

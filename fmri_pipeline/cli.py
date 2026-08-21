@@ -59,6 +59,7 @@ from .plans import (
 from .preprocess_batch import run_preprocess_sessions
 from .qc import write_preprocessing_qc_report
 from .qc.judge import judge_session
+from .qc.review import export_records_csv, label_run, review_status, write_review_html
 from .reference_validation import validate_preprocessing_reference
 from .runtime import DEFAULT_BATCH_EXECUTION, atomic_write_json
 from .stages import StageContext, preprocess_func, validate_design
@@ -1108,6 +1109,76 @@ def _qc_judge(args: argparse.Namespace) -> int:
     return 0
 
 
+def _qc_label(args: argparse.Namespace) -> int:
+    config = PipelineConfig.from_file(args.config)
+    record = label_run(
+        config,
+        run=args.run,
+        label=args.label,
+        reviewer=args.reviewer,
+        note=args.note,
+    )
+    print(
+        json.dumps(
+            {
+                "run": record.run,
+                "human_label": record.human_label,
+                "human_reviewer": record.human_reviewer,
+                "human_note": record.human_note,
+                "record": str(
+                    Path(config.data["outputs"]["qc_dir"]).expanduser()
+                    .resolve()
+                    / "qc_judge"
+                    / f"run-{record.run}.json"
+                ),
+                "next_step": "run 'fmri-agent qc-review --config ...' "
+                "to refresh the human-review page",
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def _qc_review(args: argparse.Namespace) -> int:
+    config = PipelineConfig.from_file(args.config)
+    status = review_status(config)
+    output = (
+        Path(args.output).expanduser().resolve() if args.output else None
+    )
+    html_path = write_review_html(
+        config,
+        include_pass=bool(args.include_pass),
+        output=output,
+    )
+    export_path = export_records_csv(config)
+    print(
+        json.dumps(
+            {
+                "total": status["total"],
+                "verdicts": status["verdicts"],
+                "pending_human_review": len(status["pending_human_review"]),
+                "html_report": str(html_path),
+                "csv_export": str(export_path),
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
+def _qc_export(args: argparse.Namespace) -> int:
+    config = PipelineConfig.from_file(args.config)
+    output = (
+        Path(args.output).expanduser().resolve() if args.output else None
+    )
+    path = export_records_csv(config, output=output)
+    print(json.dumps({"csv_export": str(path)}, indent=2))
+    return 0
+
+
 def _verify_reference(args: argparse.Namespace) -> int:
     config = PipelineConfig.from_file(args.config)
     report = validate_preprocessing_reference(
@@ -1434,6 +1505,45 @@ def build_parser() -> argparse.ArgumentParser:
         help="re-judge runs that already have QC records (human labels kept)",
     )
     qc_judge.set_defaults(handler=_qc_judge)
+
+    qc_label = subparsers.add_parser(
+        "qc-label",
+        help="record the final human verdict for one run",
+    )
+    qc_label.add_argument("--config", required=True)
+    qc_label.add_argument("--run", required=True, help="run label, e.g. 09")
+    qc_label.add_argument(
+        "--label",
+        required=True,
+        choices=("pass", "fail", "uncertain"),
+        help="final human verdict for the run",
+    )
+    qc_label.add_argument(
+        "--reviewer", required=True, help="who made this call (provenance)"
+    )
+    qc_label.add_argument("--note", help="optional free-text justification")
+    qc_label.set_defaults(handler=_qc_label)
+
+    qc_review = subparsers.add_parser(
+        "qc-review",
+        help="build the human-review HTML page and refresh the CSV export",
+    )
+    qc_review.add_argument("--config", required=True)
+    qc_review.add_argument("--output", help="alternative HTML output path")
+    qc_review.add_argument(
+        "--include-pass",
+        action="store_true",
+        help="also list PASS runs in the review page",
+    )
+    qc_review.set_defaults(handler=_qc_review)
+
+    qc_export = subparsers.add_parser(
+        "qc-export",
+        help="export all QC records into one flat CSV (benchmark dataset)",
+    )
+    qc_export.add_argument("--config", required=True)
+    qc_export.add_argument("--output", help="destination CSV path")
+    qc_export.set_defaults(handler=_qc_export)
 
 
     verify_reference = subparsers.add_parser(
