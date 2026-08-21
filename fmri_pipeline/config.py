@@ -740,6 +740,7 @@ class PipelineConfig:
                     "max_retries",
                     "concurrency",
                     "checkpoints",
+                    "seed",
                 }
             )
             if unknown_visual:

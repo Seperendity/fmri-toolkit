@@ -1068,6 +1068,8 @@ def _qc_judge(args: argparse.Namespace) -> int:
 
     visual_agent = None
     skip_visual = bool(args.skip_visual) or not visual_config.get("enabled")
+    if getattr(args, "visual", False) and not args.skip_visual:
+        skip_visual = False
     if not skip_visual:
         from .agents.qc_agent import build_visual_agent_from_config
 
@@ -1417,6 +1419,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--skip-visual",
         action="store_true",
         help="skip the visual QC agent; judge on quantitative metrics only",
+    )
+    qc_judge.add_argument(
+        "--visual",
+        action="store_true",
+        help=(
+            "force-enable the visual QC agent even when qc_judge.visual."
+            "enabled is not set in the config"
+        ),
     )
     qc_judge.add_argument(
         "--force",

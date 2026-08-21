@@ -20,7 +20,6 @@ import numpy as np
 from ..bids_resolver import BidsResolver
 from .metrics import (
     FD_REFERENCE_MM,
-    FD_RADIUS_MM,
     TemporalQC,
     _nifti_info,
     compute_framewise_displacement,
@@ -132,7 +131,9 @@ def _draw_triptych(
         axis.set_axis_off()
 
 
-def _save_figure(figure: plt.Figure, path: Path) -> Path:
+def _save_figure(
+    figure: plt.Figure, path: Path, *, png: bool = True
+) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(
         path,
@@ -141,6 +142,19 @@ def _save_figure(figure: plt.Figure, path: Path) -> Path:
         facecolor="white",
         metadata={"Date": None},
     )
+    if png:
+        # Rasterized twin for visual QC agents (VLMs cannot read SVG).
+        png_path = path.with_suffix(".png")
+        try:
+            figure.savefig(
+                png_path,
+                format="png",
+                dpi=150,
+                bbox_inches="tight",
+                facecolor="white",
+            )
+        except Exception:  # pragma: no cover - PNG is best-effort
+            png_path.unlink(missing_ok=True)
     plt.close(figure)
     return path
 
