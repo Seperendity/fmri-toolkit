@@ -1,7 +1,8 @@
-"""Tests for the visual QC agent (no network: _chat is stubbed)."""
+"""Tests for the visual QC agent (no network: transports are stubbed)."""
 
 import json
 import socket
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,36 @@ from fmri_pipeline.agents.qc_agent import (
     build_visual_agent_from_config,
 )
 from fmri_pipeline.qc.decision import CheckpointVerdict
+
+
+class _FakeResponse:
+    def __init__(self, body):
+        self._body = json.dumps(body).encode("utf-8")
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def _capture_urlopen(monkeypatch, captured, content):
+    def fake_urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["payload"] = json.loads(request.data.decode("utf-8"))
+        captured["auth"] = request.get_header("Authorization")
+        return _FakeResponse(
+            {
+                "choices": [
+                    {"message": {"content": json.dumps(content)}}
+                ]
+            }
+        )
+
+    monkeypatch.setattr(qc_agent_module.urllib.request, "urlopen", fake_urlopen)
 
 
 def _make_reportlets(tmp_path: Path, run: str = "01") -> Path:
@@ -57,6 +88,18 @@ def test_parse_judge_response_accepts_clean_json():
 def test_parse_judge_response_strips_markdown_fence():
     text = '```json\n{"verdict": "PASS", "confidence": 0.9, "reason": "clean"}\n```'
     assert qc_prompt.parse_judge_response(text, "t1_extraction")["verdict"] == "PASS"
+
+
+def test_parse_judge_response_recovers_json_from_prose():
+    text = (
+        "Here is my assessment of the registration.\n\n"
+        '{"verdict": "REVIEW", "confidence": 0.6, '
+        '"reason": "temporal lobe coverage"}\n\n'
+        "Let me know if you need anything else."
+    )
+    payload = qc_prompt.parse_judge_response(text, "bold_to_t1")
+    assert payload["verdict"] == "REVIEW"
+    assert payload["confidence"] == 0.6
 
 
 @pytest.mark.parametrize(
@@ -271,3 +314,148 @@ def test_factory_reads_api_key_file(tmp_path):
     assert agent.base_url == "http://127.0.0.1:9999/v1"
     assert agent.checkpoints == ["bold_to_t1"]
     assert agent.concurrency == 3
+
+
+def test_vllm_provider_keeps_chat_template_extension(tmp_path, monkeypatch):
+    _make_reportlets(tmp_path)
+    captured = {}
+    _capture_urlopen(
+        monkeypatch,
+        captured,
+        {"verdict": "PASS", "confidence": 0.9, "reason": "ok"},
+    )
+    agent = build_visual_agent_from_config({"enabled": True})
+    findings = agent(_context(tmp_path))
+    assert agent.provider == "vllm"
+    assert captured["payload"]["chat_template_kwargs"] == {
+        "enable_thinking": False
+    }
+    assert all(item.verdict is CheckpointVerdict.PASS for item in findings)
+
+
+def test_deepseek_provider_uses_vision_model_and_clean_payload(
+    tmp_path, monkeypatch
+):
+    _make_reportlets(tmp_path)
+    captured = {}
+    _capture_urlopen(
+        monkeypatch,
+        captured,
+        {"verdict": "PASS", "confidence": 0.8, "reason": "clean"},
+    )
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "ds-secret")
+    agent = build_visual_agent_from_config({"provider": "deepseek"})
+    findings = agent(_context(tmp_path))
+    assert agent.base_url == "https://api.deepseek.com"
+    assert agent.model_name == "deepseek-v4-flash-vision-exp"
+    assert captured["url"] == "https://api.deepseek.com/chat/completions"
+    assert captured["payload"]["model"] == "deepseek-v4-flash-vision-exp"
+    assert "chat_template_kwargs" not in captured["payload"]
+    assert captured["auth"] == "Bearer ds-secret"
+    assert all(item.verdict is CheckpointVerdict.PASS for item in findings)
+
+
+def test_codex_provider_judges_via_cli(tmp_path, monkeypatch):
+    reportlet_dir = _make_reportlets(tmp_path)
+    ndjson = "\n".join(
+        [
+            json.dumps({"type": "turn.started"}),
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "agent_message",
+                        "text": (
+                            '```json\n{"verdict": "REVIEW", '
+                            '"confidence": 0.7, "reason": "skull residue"}\n```'
+                        ),
+                    },
+                }
+            ),
+        ]
+    )
+    calls = {}
+
+    def fake_run(command, **kwargs):
+        calls.setdefault("commands", []).append(list(command))
+        calls.setdefault("inputs", []).append(kwargs.get("input"))
+        return subprocess.CompletedProcess(
+            command, 0, stdout=ndjson, stderr=""
+        )
+
+    monkeypatch.setattr(qc_agent_module.subprocess, "run", fake_run)
+    agent = build_visual_agent_from_config({"provider": "codex"})
+    findings = {item.checkpoint: item for item in agent(_context(tmp_path))}
+    commands = calls["commands"]
+    assert len(commands) == 2
+    command = commands[0]
+    assert command[:4] == ["codex", "exec", "--json", "--skip-git-repo-check"]
+    # No explicit model: the CLI login/profile default is used.
+    assert "--model" not in command
+    assert str(reportlet_dir / "anat-brain-extraction.png") in command
+    # Prompt travels over stdin and carries both system contract and rubric.
+    assert "quality-control judge" in calls["inputs"][0]
+    assert "brain extraction" in calls["inputs"][0]
+    assert "BOLD-to-T1 registration" in calls["inputs"][1]
+    assert findings["t1_extraction"].verdict is CheckpointVerdict.REVIEW
+    assert findings["t1_extraction"].confidence == 0.7
+    assert findings["t1_extraction"].model == "codex-exec-default"
+
+
+def test_codex_provider_degrades_failure_to_error_finding(tmp_path, monkeypatch):
+    _make_reportlets(tmp_path)
+
+    def fake_run(command, **kwargs):
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr="boom")
+
+    monkeypatch.setattr(qc_agent_module.subprocess, "run", fake_run)
+    agent = QwenVisualAgent(provider="codex", max_retries=0)
+    findings = agent(_context(tmp_path))
+    assert findings
+    for item in findings:
+        assert item.verdict is CheckpointVerdict.ERROR
+        assert "codex exec failed (1)" in (item.reason or "")
+
+
+def test_codex_provider_missing_cli_degrades_to_error(tmp_path, monkeypatch):
+    _make_reportlets(tmp_path)
+
+    def fake_run(command, **kwargs):
+        raise FileNotFoundError("codex")
+
+    monkeypatch.setattr(qc_agent_module.subprocess, "run", fake_run)
+    agent = QwenVisualAgent(provider="codex", max_retries=0)
+    findings = agent(_context(tmp_path))
+    for item in findings:
+        assert item.verdict is CheckpointVerdict.ERROR
+        assert "codex CLI not found" in (item.reason or "")
+
+
+def test_codex_agent_text_extraction_tolerates_legacy_schema():
+    stdout = "\n".join(
+        [
+            json.dumps({"type": "session.created"}),
+            json.dumps(
+                {
+                    "msg": {
+                        "type": "agent_message",
+                        "message": '{"verdict": "FAIL", '
+                        '"confidence": 0.95, "reason": "cut cortex"}',
+                    }
+                }
+            ),
+        ]
+    )
+    text = qc_agent_module._extract_codex_agent_text(stdout)
+    payload = qc_prompt.parse_judge_response(text, "t1_extraction")
+    assert payload["verdict"] == "FAIL"
+
+
+def test_factory_accepts_provider_casing_and_rejects_unknown():
+    agent = build_visual_agent_from_config({"provider": " DeepSeek "})
+    assert agent.provider == "deepseek"
+    assert agent.model_name == "deepseek-v4-flash-vision-exp"
+    with pytest.raises(ValueError):
+        build_visual_agent_from_config({"provider": "nope"})
+    with pytest.raises(ValueError):
+        QwenVisualAgent(provider="nope")

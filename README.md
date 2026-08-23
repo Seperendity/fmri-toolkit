@@ -202,7 +202,46 @@ Open `<SUBJECT_WORKDIR>/ses-01/qc/qc_report.html` and manually review motion,
 distortion, registration, temporal behavior, and coverage. Repeat with the
 corresponding configuration for each remaining session.
 
-### 5. Choose the GLM Scope
+### 5. Automated QC Judging (optional)
+
+Once the visual report exists, `qc-judge` screens every run quantitatively
+(FD, standardized DVARS, within-session robust-z anomalies) and optionally
+asks a vision model to judge the rendered reportlets:
+
+```bash
+fmri-agent qc-judge  --config <SUBJECT_WORKDIR>/ses-01/pipeline.yaml
+fmri-agent qc-review --config <SUBJECT_WORKDIR>/ses-01/pipeline.yaml
+fmri-agent qc-label  --config <SUBJECT_WORKDIR>/ses-01/pipeline.yaml \
+  --run 09 --label pass --reviewer YOUR_NAME
+```
+
+The visual judge is configured under `qc_judge.visual` in the session YAML:
+
+```yaml
+qc_judge:
+  thresholds:
+    mean_fd_mm: 0.3
+  min_anomaly_group_size: 5
+  visual:
+    enabled: true
+    provider: vllm   # vllm | deepseek | codex
+    concurrency: 2
+```
+
+- `vllm` (default): any OpenAI-compatible endpoint (`base_url`, `model`,
+  optional `api_key_file`). Intended for self-hosted VLMs such as Qwen.
+- `deepseek`: hosted DeepSeek API; export `DEEPSEEK_API_KEY` and use
+  `model: deepseek-v4-flash-vision-exp` — the only DeepSeek model that
+  accepts image input, experimental upstream.
+- `codex`: drives a locally installed, logged-in Codex CLI (`codex login`),
+  so ChatGPT/Codex subscription access works without an API key; set
+  `model:` only to pin a specific Codex model.
+
+The agent only screens runs. FAIL/REVIEW verdicts require human confirmation
+through `qc-label`, and every record keeps reviewer provenance for later
+agreement analysis (`fmri-agent qc-export`).
+
+### 6. Choose the GLM Scope
 
 Independent session models fit each session separately. The batch prefix is used
 only to keep stimulus offsets stable.

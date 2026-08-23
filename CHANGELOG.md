@@ -19,6 +19,11 @@
 - `plan-batch --external-t1`：在 ses-01 未采集 T1 时完整校验并隔离复制既有 T1，
   对 staged JSON 执行隐私脱敏并分别记录源/staged 哈希；确认和执行前会绑定校验
   batch、config、run manifest 和人工审核 TSV。
+- 自动 QC 判读（`qc-judge`）：FD/stdDVARS 定量指标、session 内 robust-z 相对异常、
+  PASS/REVIEW/FAIL 决策引擎，以及可插拔的视觉 judge 后端——本地 vLLM
+  （OpenAI-compatible）、DeepSeek 官方 API（`deepseek-v4-flash-vision-exp`，
+  需 `DEEPSEEK_API_KEY`）和 Codex CLI 订阅授权（`codex exec`）；人工复核闭环
+  （`qc-label`/`qc-review`）与 benchmark CSV 导出（`qc-export`）。
 
 ### Changed
 

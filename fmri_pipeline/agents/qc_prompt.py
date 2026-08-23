@@ -111,6 +111,37 @@ def resolve_checkpoint_images(
     return paths
 
 
+def _format_metrics_block(metrics: Optional[Dict[str, Any]]) -> str:
+    metric_lines = []
+    for name, value in sorted((metrics or {}).items()):
+        if isinstance(value, (int, float)) and value is not None:
+            metric_lines.append(f"- {name}: {value:.4g}")
+        elif isinstance(value, str):
+            metric_lines.append(f"- {name}: {value}")
+    return (
+        "\n\nQuantitative metrics for this run:\n" + "\n".join(metric_lines)
+        if metric_lines
+        else ""
+    )
+
+
+def _format_user_text(
+    definition: Dict[str, Any],
+    *,
+    subject: str,
+    session: str,
+    run: str,
+    metrics: Optional[Dict[str, Any]],
+) -> str:
+    return f"""Checkpoint: {definition['title']}
+Subject {subject}, session {session}, run {run}.{_format_metrics_block(metrics)}
+
+{definition['rubric']}
+
+Inspect the attached image(s) and reply with exactly one JSON object:
+{{"verdict": "...", "confidence": ..., "reason": "..."}}"""
+
+
 def build_messages(
     checkpoint: str,
     *,
@@ -123,24 +154,9 @@ def build_messages(
     """Build an OpenAI-compatible multimodal chat payload."""
 
     definition = _RUBRICS[checkpoint]
-    metric_lines = []
-    for name, value in sorted((metrics or {}).items()):
-        if isinstance(value, (int, float)) and value is not None:
-            metric_lines.append(f"- {name}: {value:.4g}")
-        elif isinstance(value, str):
-            metric_lines.append(f"- {name}: {value}")
-    metrics_block = (
-        "\n\nQuantitative metrics for this run:\n" + "\n".join(metric_lines)
-        if metric_lines
-        else ""
+    user_text = _format_user_text(
+        definition, subject=subject, session=session, run=run, metrics=metrics
     )
-    user_text = f"""Checkpoint: {definition['title']}
-Subject {subject}, session {session}, run {run}.{metrics_block}
-
-{definition['rubric']}
-
-Inspect the attached image(s) and reply with exactly one JSON object:
-{{"verdict": "...", "confidence": ..., "reason": "..."}}"""
     content: List[Dict[str, Any]] = [{"type": "text", "text": user_text}]
     for path in image_paths:
         content.append(
@@ -155,11 +171,56 @@ Inspect the attached image(s) and reply with exactly one JSON object:
     ]
 
 
+def build_flat_prompt(
+    checkpoint: str,
+    *,
+    subject: str,
+    session: str,
+    run: str,
+    metrics: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Build the same judge contract as one flat text prompt.
+
+    Used by transports without structured chat messages (the ``codex``
+    CLI): system prompt and rubric travel as plain text, images are
+    attached out-of-band by the caller.
+    """
+
+    definition = _RUBRICS[checkpoint]
+    user_text = _format_user_text(
+        definition, subject=subject, session=session, run=run, metrics=metrics
+    )
+    return f"{SYSTEM_PROMPT}\n\n---\n\n{user_text}"
+
+
 def _image_data_url(path: Path) -> str:
     import base64
 
     encoded = base64.b64encode(Path(path).read_bytes()).decode("ascii")
     return f"data:image/png;base64,{encoded}"
+
+
+def _extract_json_object(text: str) -> Optional[str]:
+    """Return the first top-level ``{...}`` span, or ``None``.
+
+    Best-effort recovery for judge answers that wrap the verdict JSON in
+    conversational prose. Depth counting treats braces inside strings
+    naively, so this is only a fallback after strict parsing fails.
+    """
+
+    start = text.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    for index in range(start, len(text)):
+        character = text[index]
+        if character == "{":
+            depth += 1
+        elif character == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : index + 1]
+    return None
 
 
 def parse_judge_response(text: str, checkpoint: str) -> Dict[str, Any]:
@@ -177,8 +238,20 @@ def parse_judge_response(text: str, checkpoint: str) -> Dict[str, Any]:
         cleaned = cleaned.strip()
     try:
         payload = json.loads(cleaned)
-    except json.JSONDecodeError as error:
-        raise ValueError(f"judge response is not valid JSON: {error}") from error
+    except json.JSONDecodeError:
+        # Hosted chat models often prepend/append prose around the JSON
+        # object; recover the embedded object before giving up.
+        candidate = _extract_json_object(cleaned)
+        if candidate is None:
+            raise ValueError(
+                f"judge response is not valid JSON: {cleaned[:80]!r}"
+            )
+        try:
+            payload = json.loads(candidate)
+        except json.JSONDecodeError as error:
+            raise ValueError(
+                f"judge response is not valid JSON: {error}"
+            ) from error
     if not isinstance(payload, dict):
         raise ValueError("judge response is not a JSON object")
     verdict = str(payload.get("verdict", "")).upper()

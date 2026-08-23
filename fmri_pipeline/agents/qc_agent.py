@@ -1,26 +1,40 @@
-"""Visual QC agent backed by a local vLLM (OpenAI-compatible) endpoint.
+"""Visual QC agent backed by interchangeable vision-model providers.
 
 The agent renders no images and makes no preprocessing decisions: it reads
-existing QC reportlet PNGs, asks the vision-language model to judge them
+existing QC reportlet PNGs, asks a vision-language model to judge them
 against fixed rubrics, and returns :class:`VisualFinding` entries for the
 decision engine. Failed or unparseable judge responses become
 ``CheckpointVerdict.ERROR`` findings, which the decision engine routes to
 human review instead of silently passing.
+
+Supported providers (``qc_judge.visual.provider``):
+
+- ``vllm``     local/self-hosted OpenAI-compatible endpoint (default);
+               any OpenAI-compatible server works via ``base_url``.
+- ``deepseek`` DeepSeek hosted API; requires the exact vision model
+               ``deepseek-v4-flash-vision-exp`` (experimental upstream).
+- ``codex``    shells out to a locally installed, logged-in ``codex`` CLI
+               so ChatGPT/Codex subscription auth can be used instead of
+               an API key.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, Iterator, List, Mapping, Optional
 
 from ..qc.decision import CheckpointVerdict, VisualFinding
 from . import qc_prompt
 
+
+DEFAULT_PROVIDER = "vllm"
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8000/v1"
 DEFAULT_MODEL = "qwen3.8-27b"
@@ -29,19 +43,40 @@ DEFAULT_TIMEOUT_SECONDS = 180.0
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_SEED = 0
 
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+DEEPSEEK_VISION_MODEL = "deepseek-v4-flash-vision-exp"
+DEEPSEEK_API_KEY_ENV = "DEEPSEEK_API_KEY"
+
+CODEX_BINARY = "codex"
+CODEX_DEFAULT_MODEL_NAME = "codex-exec-default"
+
+# Per-provider fallbacks used when the config mapping omits the fields.
+# ``codex`` delegates model choice to the CLI login/profile by default.
+PROVIDER_DEFAULTS: Dict[str, Dict[str, Optional[str]]] = {
+    "vllm": {"base_url": DEFAULT_BASE_URL, "model": DEFAULT_MODEL},
+    "deepseek": {"base_url": DEEPSEEK_BASE_URL, "model": DEEPSEEK_VISION_MODEL},
+    "codex": {"base_url": None, "model": None},
+}
+PROVIDER_API_KEY_ENV: Dict[str, Optional[str]] = {
+    "vllm": None,
+    "deepseek": DEEPSEEK_API_KEY_ENV,
+    "codex": None,
+}
+
 # Checkpoints whose images do not depend on the run label: judged once per
 # session and reused for every run of that session.
 SESSION_LEVEL_CHECKPOINTS = {"t1_extraction"}
 
 
 class QwenVisualAgent:
-    """Judge QC reportlets with a local OpenAI-compatible VLM endpoint."""
+    """Judge QC reportlets with a configurable vision-model backend."""
 
     def __init__(
         self,
         *,
-        base_url: str = DEFAULT_BASE_URL,
-        model: str = DEFAULT_MODEL,
+        provider: str = DEFAULT_PROVIDER,
+        base_url: Optional[str] = None,
+        model: Optional[str] = None,
         api_key: Optional[str] = None,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         max_retries: int = DEFAULT_MAX_RETRIES,
@@ -49,8 +84,22 @@ class QwenVisualAgent:
         seed: int = DEFAULT_SEED,
         concurrency: int = 1,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.model_name = model
+        provider = str(provider).strip().lower()
+        if provider not in PROVIDER_DEFAULTS:
+            raise ValueError(
+                f"unknown visual QC provider {provider!r}; expected one of "
+                f"{', '.join(sorted(PROVIDER_DEFAULTS))}"
+            )
+        defaults = PROVIDER_DEFAULTS[provider]
+        self.provider = provider
+        self.base_url = (
+            str(base_url if base_url else defaults["base_url"] or "").rstrip("/")
+            or None
+        )
+        model_name = str(model) if model else defaults["model"]
+        if provider == "codex" and not model_name:
+            model_name = CODEX_DEFAULT_MODEL_NAME
+        self.model_name = model_name
         self.api_key = api_key
         self.timeout_seconds = float(timeout_seconds)
         self.max_retries = int(max_retries)
@@ -158,18 +207,32 @@ class QwenVisualAgent:
         metrics: Mapping[str, Any],
         image_paths: List[Path],
     ) -> VisualFinding:
-        messages = qc_prompt.build_messages(
-            checkpoint,
-            subject=subject,
-            session=session,
-            run=run,
-            metrics=dict(metrics),
-            image_paths=image_paths,
-        )
+        if self.provider == "codex":
+            prompt = qc_prompt.build_flat_prompt(
+                checkpoint,
+                subject=subject,
+                session=session,
+                run=run,
+                metrics=dict(metrics),
+            )
+            messages = None
+        else:
+            prompt = None
+            messages = qc_prompt.build_messages(
+                checkpoint,
+                subject=subject,
+                session=session,
+                run=run,
+                metrics=dict(metrics),
+                image_paths=image_paths,
+            )
         last_error: Optional[str] = None
         for attempt in range(self.max_retries + 1):
             try:
-                text = self._chat(messages)
+                if self.provider == "codex":
+                    text = self._chat_codex(prompt, image_paths)
+                else:
+                    text = self._chat(messages)
                 payload = qc_prompt.parse_judge_response(text, checkpoint)
                 return VisualFinding(
                     checkpoint=checkpoint,
@@ -192,14 +255,16 @@ class QwenVisualAgent:
         )
 
     def _chat(self, messages: List[Dict[str, Any]]) -> str:
-        payload = {
+        payload: Dict[str, Any] = {
             "model": self.model_name,
             "messages": messages,
             "temperature": 0.0,
             "max_tokens": 512,
             "seed": self.seed,
-            "chat_template_kwargs": {"enable_thinking": False},
         }
+        if self.provider == "vllm":
+            # vLLM-specific extension; hosted APIs reject unknown fields.
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -216,38 +281,132 @@ class QwenVisualAgent:
                 body = json.load(response)
         except urllib.error.HTTPError as error:
             detail = error.read().decode("utf-8", errors="replace")[:200]
-            raise RuntimeError(f"vLLM HTTP {error.code}: {detail}") from error
+            raise RuntimeError(f"{self.provider} HTTP {error.code}: {detail}") from error
         except urllib.error.URLError as error:
-            raise RuntimeError(f"vLLM unreachable: {error.reason}") from error
+            raise RuntimeError(f"{self.provider} unreachable: {error.reason}") from error
         except OSError as error:
             # Read timeouts surface as socket.timeout, which is an OSError
             # but not a URLError (on Python < 3.10); letting it escape would
             # crash the whole judging session instead of degrading this
             # checkpoint to an ERROR finding for human review.
-            raise RuntimeError(f"vLLM connection failed: {error}") from error
+            raise RuntimeError(f"{self.provider} connection failed: {error}") from error
         try:
             message = body["choices"][0]["message"]
         except (KeyError, IndexError, TypeError) as error:
-            raise RuntimeError("unexpected vLLM response shape") from error
+            raise RuntimeError(f"unexpected {self.provider} response shape") from error
         content = message.get("content")
         if not isinstance(content, str) or not content.strip():
-            raise RuntimeError("vLLM returned empty content")
+            raise RuntimeError(f"{self.provider} returned empty content")
         return content
+
+    # -- codex CLI transport ----------------------------------------------
+
+    def _chat_codex(self, prompt: str, image_paths: List[Path]) -> str:
+        """Judge one checkpoint through a logged-in ``codex`` CLI.
+
+        The rubric prompt goes over stdin (omitting the positional argument
+        makes ``codex exec`` read stdin), which sidesteps the known upstream
+        bug where a greedy ``--image`` flag swallows a positional prompt.
+        """
+
+        command = [CODEX_BINARY, "exec", "--json", "--skip-git-repo-check"]
+        if self.model_name and self.model_name != CODEX_DEFAULT_MODEL_NAME:
+            command.extend(["--model", self.model_name])
+        for path in image_paths:
+            command.extend(["--image", str(path)])
+        try:
+            completed = subprocess.run(
+                command,
+                input=prompt,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout_seconds,
+                check=False,
+            )
+        except FileNotFoundError as error:
+            raise RuntimeError(
+                "codex CLI not found on PATH; install it and run "
+                "'codex login', or pick another qc_judge.visual.provider"
+            ) from error
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(
+                f"codex exec timed out after {self.timeout_seconds:.0f}s"
+            ) from error
+        if completed.returncode != 0:
+            tail = (completed.stderr or completed.stdout or "").strip()[-200:]
+            raise RuntimeError(f"codex exec failed ({completed.returncode}): {tail}")
+        return _extract_codex_agent_text(completed.stdout)
+
+
+def _extract_codex_agent_text(stdout: str) -> str:
+    """Return the final agent message from ``codex exec --json`` NDJSON."""
+
+    texts: List[str] = []
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            event = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        texts.extend(_iter_agent_texts(event))
+    for text in reversed(texts):
+        if text.strip():
+            return text
+    raise RuntimeError(
+        "could not find an agent message in codex exec output; "
+        f"tail: {stdout.strip()[-160:]!r}"
+    )
+
+
+def _iter_agent_texts(node: Any) -> Iterator[str]:
+    """Yield agent-message texts from any codex JSON event schema.
+
+    Tolerates both the current ``{"type": "item.completed", "item":
+    {"type": "agent_message", "text": ...}}`` events and older payloads
+    that nest the message under other keys.
+    """
+
+    if isinstance(node, dict):
+        if node.get("type") == "agent_message":
+            text = node.get("text") or node.get("message")
+            if isinstance(text, str):
+                yield text
+        for value in node.values():
+            yield from _iter_agent_texts(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _iter_agent_texts(item)
 
 
 def build_visual_agent_from_config(visual_config: Mapping[str, Any]) -> QwenVisualAgent:
     """Create an agent from the ``qc_judge.visual`` config mapping."""
 
+    provider = str(
+        visual_config.get("provider", DEFAULT_PROVIDER)
+    ).strip().lower()
+
+    api_key_file = visual_config.get(
+        "api_key_file", DEFAULT_API_KEY_FILE if provider == "vllm" else None
+    )
     api_key = None
-    api_key_file = visual_config.get("api_key_file", DEFAULT_API_KEY_FILE)
     if api_key_file:
         candidate = Path(str(api_key_file)).expanduser()
         if candidate.exists():
             api_key = candidate.read_text(encoding="utf-8").strip() or None
+    if api_key is None and provider != "codex":
+        env_name = visual_config.get("api_key_env") or PROVIDER_API_KEY_ENV.get(
+            provider
+        )
+        if env_name:
+            api_key = os.environ.get(str(env_name)) or None
+
     checkpoints = visual_config.get("checkpoints")
     return QwenVisualAgent(
-        base_url=str(visual_config.get("base_url", DEFAULT_BASE_URL)),
-        model=str(visual_config.get("model", DEFAULT_MODEL)),
+        provider=provider,
+        base_url=visual_config.get("base_url"),
+        model=visual_config.get("model"),
         api_key=api_key,
         timeout_seconds=float(
             visual_config.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)

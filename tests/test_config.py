@@ -441,3 +441,35 @@ def test_shared_session_anatomy_selector_is_accepted(tmp_path):
         "preproc_dir": str(tmp_path / "ses-01" / "anat_fieldmap"),
     }
     PipelineConfig.from_dict(data)
+
+
+def test_qc_judge_section_is_optional_and_validated(tmp_path):
+    data = minimal_config(tmp_path)
+    # Absent section stays valid.
+    PipelineConfig.from_dict(data)
+
+    data["qc_judge"] = {
+        "thresholds": {"mean_fd_mm": 0.35},
+        "min_anomaly_group_size": 4,
+        "anomaly_z_threshold": 3.5,
+        "visual": {
+            "enabled": True,
+            "provider": "DeepSeek",
+            "concurrency": 2,
+        },
+    }
+    PipelineConfig.from_dict(data)
+
+    data["qc_judge"]["unknown_key"] = True
+    with pytest.raises(ConfigError, match="unknown fields in qc_judge"):
+        PipelineConfig.from_dict(data)
+    del data["qc_judge"]["unknown_key"]
+
+    data["qc_judge"]["visual"]["provider"] = "nope"
+    with pytest.raises(ConfigError, match="provider must be one of"):
+        PipelineConfig.from_dict(data)
+
+    data["qc_judge"]["visual"]["provider"] = "vllm"
+    data["qc_judge"]["thresholds"] = {"mean_fd_mm": "0.3"}
+    with pytest.raises(ConfigError, match="thresholds must map"):
+        PipelineConfig.from_dict(data)

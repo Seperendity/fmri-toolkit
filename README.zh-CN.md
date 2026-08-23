@@ -164,7 +164,43 @@ fmri-agent build-qc-report \
 打开 `<SUBJECT_WORKDIR>/ses-01/qc/qc_report.html`，完成运动、畸变、配准、时序和覆盖的
 人工审核；其余 session 使用对应配置重复执行。
 
-### 5. 选择 GLM 范围
+### 5. 自动 QC 判读（可选）
+
+生成视觉报告后，`qc-judge` 会定量筛查每个 run（FD、standardized DVARS、session 内
+robust-z 异常），并可选地让视觉模型判读渲染出的 reportlet：
+
+```bash
+fmri-agent qc-judge  --config <SUBJECT_WORKDIR>/ses-01/pipeline.yaml
+fmri-agent qc-review --config <SUBJECT_WORKDIR>/ses-01/pipeline.yaml
+fmri-agent qc-label  --config <SUBJECT_WORKDIR>/ses-01/pipeline.yaml \
+  --run 09 --label pass --reviewer YOUR_NAME
+```
+
+视觉 judge 在 session YAML 的 `qc_judge.visual` 下配置：
+
+```yaml
+qc_judge:
+  thresholds:
+    mean_fd_mm: 0.3
+  min_anomaly_group_size: 5
+  visual:
+    enabled: true
+    provider: vllm   # vllm | deepseek | codex
+    concurrency: 2
+```
+
+- `vllm`（默认）：任意 OpenAI-compatible 端点（`base_url`、`model`，可选
+  `api_key_file`），面向自部署 VLM（如 Qwen）。
+- `deepseek`：DeepSeek 官方 API；设置环境变量 `DEEPSEEK_API_KEY` 并使用
+  `model: deepseek-v4-flash-vision-exp`——目前唯一接受图像输入的 DeepSeek 模型，
+  上游标记为 experimental。
+- `codex`：调用本地已安装且已登录的 Codex CLI（`codex login`），可直接使用
+  ChatGPT/Codex 订阅额度而无需 API key；仅当需要固定模型时才设置 `model:`。
+
+agent 只负责筛查：FAIL/REVIEW 必须通过 `qc-label` 由人工确认，所有记录保留 reviewer
+provenance，供后续一致性分析导出（`fmri-agent qc-export`）。
+
+### 6. 选择 GLM 范围
 
 独立 session 模型：每个 session 分别拟合，batch 前缀仅用于稳定 stimulus offset。
 

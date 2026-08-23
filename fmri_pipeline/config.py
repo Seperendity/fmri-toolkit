@@ -330,6 +330,10 @@ class PipelineConfig:
             unknown = sorted(set(value) - allowed)
             if unknown:
                 raise ConfigError(f"unknown fields in {section}: {', '.join(unknown)}")
+            if section not in REQUIRED_SECTION_FIELDS:
+                # Optional section (e.g. qc_judge): field names were checked
+                # against `allowed` above; it has no mandatory fields.
+                continue
             missing_fields = sorted(REQUIRED_SECTION_FIELDS[section] - set(value))
             if missing_fields:
                 raise ConfigError(
@@ -733,9 +737,11 @@ class PipelineConfig:
                 set(visual)
                 - {
                     "enabled",
+                    "provider",
                     "base_url",
                     "model",
                     "api_key_file",
+                    "api_key_env",
                     "timeout_seconds",
                     "max_retries",
                     "concurrency",
@@ -747,6 +753,16 @@ class PipelineConfig:
                 raise ConfigError(
                     "unknown fields in qc_judge.visual: "
                     + ", ".join(unknown_visual)
+                )
+            provider = visual.get("provider")
+            if provider is not None and str(provider).strip().lower() not in (
+                "vllm",
+                "deepseek",
+                "codex",
+            ):
+                raise ConfigError(
+                    "qc_judge.visual.provider must be one of: "
+                    "vllm, deepseek, codex"
                 )
 
         overrides = self.data.get("overrides", [])
