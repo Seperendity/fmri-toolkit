@@ -58,9 +58,15 @@ from .plans import (
 )
 from .preprocess_batch import run_preprocess_sessions
 from .qc import write_preprocessing_qc_report
+from .qc.batch_judge import judge_batch
 from .qc.decision import ANOMALY_Z_THRESHOLD
 from .qc.judge import judge_session
-from .qc.review import export_records_csv, label_run, review_status, write_review_html
+from .qc.review import (
+    export_records_csv,
+    label_runs,
+    review_status,
+    write_review_html,
+)
 from .reference_validation import validate_preprocessing_reference
 from .runtime import DEFAULT_BATCH_EXECUTION, atomic_write_json
 from .stages import StageContext, preprocess_func, validate_design
@@ -1062,6 +1068,31 @@ def _qc_report(args: argparse.Namespace) -> int:
 
 
 def _qc_judge(args: argparse.Namespace) -> int:
+    if args.batch:
+        if getattr(args, "runs", None):
+            raise ValueError(
+                "--runs applies to single-session mode (--config) only"
+            )
+        sessions = None
+        if getattr(args, "sessions", None):
+            sessions = (
+                None
+                if args.sessions.strip().lower() == "all"
+                else _parse_glm_session_labels(args.sessions)
+            )
+        report = judge_batch(
+            Path(args.batch),
+            sessions=sessions,
+            skip_visual=bool(args.skip_visual),
+            force_visual=bool(getattr(args, "visual", False)),
+            force=bool(args.force),
+        )
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0 if report["valid"] else 2
+
+    if getattr(args, "sessions", None):
+        raise ValueError("--sessions applies to batch mode (--batch) only")
+
     config = PipelineConfig.from_file(args.config)
     qc_judge_config = config.data.get("qc_judge", {}) or {}
     thresholds = qc_judge_config.get("thresholds") or {}
@@ -1114,9 +1145,22 @@ def _qc_judge(args: argparse.Namespace) -> int:
 
 def _qc_label(args: argparse.Namespace) -> int:
     config = PipelineConfig.from_file(args.config)
-    record = label_run(
+    if args.run:
+        runs = [args.run]
+    else:
+        runs = []
+        for token in str(args.runs).split(","):
+            run = token.strip()
+            if not run:
+                raise ValueError(
+                    f"invalid --runs value {args.runs!r}; use comma-separated "
+                    "run labels such as 02,04,05"
+                )
+            if run not in runs:
+                runs.append(run)
+    records = label_runs(
         config,
-        run=args.run,
+        runs=runs,
         label=args.label,
         reviewer=args.reviewer,
         note=args.note,
@@ -1124,15 +1168,20 @@ def _qc_label(args: argparse.Namespace) -> int:
     print(
         json.dumps(
             {
-                "run": record.run,
-                "human_label": record.human_label,
-                "human_reviewer": record.human_reviewer,
-                "human_note": record.human_note,
-                "record": str(
+                "labeled": [
+                    {
+                        "run": record.run,
+                        "human_label": record.human_label,
+                        "human_reviewer": record.human_reviewer,
+                        "human_note": record.human_note,
+                        "human_timestamp_utc": record.human_timestamp_utc,
+                    }
+                    for record in records
+                ],
+                "record_dir": str(
                     Path(config.data["outputs"]["qc_dir"]).expanduser()
                     .resolve()
                     / "qc_judge"
-                    / f"run-{record.run}.json"
                 ),
                 "next_step": "run 'fmri-agent qc-review --config ...' "
                 "to refresh the human-review page",
@@ -1483,7 +1532,25 @@ def build_parser() -> argparse.ArgumentParser:
         "qc-judge",
         help="run automated QC judging (metrics + anomaly + optional visual agent)",
     )
-    qc_judge.add_argument("--config", required=True)
+    qc_source = qc_judge.add_mutually_exclusive_group(required=True)
+    qc_source.add_argument(
+        "--config", help="session pipeline.yaml to judge (single-session mode)"
+    )
+    qc_source.add_argument(
+        "--batch",
+        help=(
+            "batch.yaml to judge; every selected session is judged with its "
+            "own pipeline config and a cross-session dashboard is written "
+            "next to the batch manifest"
+        ),
+    )
+    qc_judge.add_argument(
+        "--sessions",
+        help=(
+            "batch mode only: comma-separated session numbers such as 01,03 "
+            "(default: all batch sessions)"
+        ),
+    )
     qc_judge.add_argument(
         "--runs",
         nargs="+",
@@ -1511,15 +1578,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     qc_label = subparsers.add_parser(
         "qc-label",
-        help="record the final human verdict for one run",
+        help="record the final human verdict for one or more runs",
     )
     qc_label.add_argument("--config", required=True)
-    qc_label.add_argument("--run", required=True, help="run label, e.g. 09")
+    qc_run_group = qc_label.add_mutually_exclusive_group(required=True)
+    qc_run_group.add_argument("--run", help="single run label, e.g. 09")
+    qc_run_group.add_argument(
+        "--runs",
+        help=(
+            "comma-separated run labels receiving the same verdict, "
+            "e.g. 02,04,05"
+        ),
+    )
     qc_label.add_argument(
         "--label",
         required=True,
         choices=("pass", "fail", "uncertain"),
-        help="final human verdict for the run",
+        help="final human verdict for the run(s)",
     )
     qc_label.add_argument(
         "--reviewer", required=True, help="who made this call (provenance)"

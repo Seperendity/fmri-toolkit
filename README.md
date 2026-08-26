@@ -206,13 +206,34 @@ corresponding configuration for each remaining session.
 
 Once the visual report exists, `qc-judge` screens every run quantitatively
 (FD, standardized DVARS, within-session robust-z anomalies) and optionally
-asks a vision model to judge the rendered reportlets:
+asks a vision model to judge the rendered reportlets. Single-session mode:
 
 ```bash
 fmri-agent qc-judge  --config <SUBJECT_WORKDIR>/ses-01/pipeline.yaml
 fmri-agent qc-review --config <SUBJECT_WORKDIR>/ses-01/pipeline.yaml
 fmri-agent qc-label  --config <SUBJECT_WORKDIR>/ses-01/pipeline.yaml \
   --run 09 --label pass --reviewer YOUR_NAME
+```
+
+Batch mode judges a whole subject in one call: every session is judged with
+its own pipeline configuration (including its own `qc_judge` thresholds and
+visual settings), sessions without a visual payload are reported as
+`skipped` instead of failing, and an aggregate `batch_qc_judge.json` report
+plus a cross-session triage page `batch_qc_dashboard.html` are written next
+to `batch.yaml`. The dashboard links each session name to its human-review
+page:
+
+```bash
+fmri-agent qc-judge --batch <SUBJECT_WORKDIR>/batch.yaml \
+  [--sessions 01,02] [--skip-visual] [--force]
+```
+
+Human labeling accepts comma-separated bulk form; one verdict is written to
+several run records at once (nothing is written when any record is missing):
+
+```bash
+fmri-agent qc-label --config ... --runs 02,04,05 --label pass \
+  --reviewer YOUR_NAME
 ```
 
 The visual judge is configured under `qc_judge.visual` in the session YAML:

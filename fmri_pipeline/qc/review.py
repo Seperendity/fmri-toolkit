@@ -17,7 +17,7 @@ import csv
 import html
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from .decision import QCRecord, Verdict
 from .judge import JUDGE_DIRNAME
@@ -50,6 +50,66 @@ def load_records(config: Any) -> List[QCRecord]:
     return records
 
 
+def label_runs(
+    config: Any,
+    *,
+    runs: Sequence[str],
+    label: str,
+    reviewer: str,
+    note: Optional[str] = None,
+) -> List[QCRecord]:
+    """Write the human verdict for several runs (all-or-nothing).
+
+    Every run's record must exist before anything is written; otherwise the
+    call raises without modifying any record. All labeled runs share one
+    timestamp marking when this labeling decision was made.
+    """
+
+    normalized = label.strip().lower()
+    if normalized not in ALLOWED_LABELS:
+        raise ValueError(
+            f"label must be one of {', '.join(ALLOWED_LABELS)}; got {label!r}"
+        )
+    if not reviewer.strip():
+        raise ValueError("reviewer name is required for provenance")
+    ordered: List[str] = []
+    for token in runs:
+        run = str(token).strip()
+        if not run:
+            raise ValueError("run labels must be non-empty")
+        if run not in ordered:
+            ordered.append(run)
+    if not ordered:
+        raise ValueError("at least one run must be labeled")
+    judge_dir = _judge_dir(config)
+    record_paths: Dict[str, Path] = {}
+    missing = []
+    for run in ordered:
+        record_path = judge_dir / f"run-{run}.json"
+        if record_path.exists():
+            record_paths[run] = record_path
+        else:
+            missing.append(run)
+    if missing:
+        raise FileNotFoundError(
+            "no QC records for run(s) "
+            + ", ".join(missing)
+            + f"; judged records live under {judge_dir}"
+        )
+    timestamp = datetime.now(timezone.utc).isoformat()
+    records: List[QCRecord] = []
+    for run in ordered:
+        record_path = record_paths[run]
+        record = QCRecord.load(record_path)
+        record.human_label = normalized
+        record.human_reviewer = reviewer.strip()
+        record.human_note = note.strip() if note else None
+        record.human_timestamp_utc = timestamp
+        record.save(record_path)
+        records.append(record)
+    return records
+
+
 def label_run(
     config: Any,
     *,
@@ -60,24 +120,7 @@ def label_run(
 ) -> QCRecord:
     """Write the human verdict for one run into its QCRecord (atomic)."""
 
-    normalized = label.strip().lower()
-    if normalized not in ALLOWED_LABELS:
-        raise ValueError(
-            f"label must be one of {', '.join(ALLOWED_LABELS)}; got {label!r}"
-        )
-    if not reviewer.strip():
-        raise ValueError("reviewer name is required for provenance")
-    judge_dir = _judge_dir(config)
-    record_path = judge_dir / f"run-{run}.json"
-    if not record_path.exists():
-        raise FileNotFoundError(f"no QC record for run {run}: {record_path}")
-    record = QCRecord.load(record_path)
-    record.human_label = normalized
-    record.human_reviewer = reviewer.strip()
-    record.human_note = note.strip() if note else None
-    record.human_timestamp_utc = datetime.now(timezone.utc).isoformat()
-    record.save(record_path)
-    return record
+    return label_runs(config, runs=[run], label=label, reviewer=reviewer, note=note)[0]
 
 
 def export_records_csv(config: Any, output: Optional[Path] = None) -> Path:

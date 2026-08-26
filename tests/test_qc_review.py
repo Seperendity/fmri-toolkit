@@ -16,6 +16,7 @@ from fmri_pipeline.qc.judge import judge_session
 from fmri_pipeline.qc.review import (
     export_records_csv,
     label_run,
+    label_runs,
     load_records,
     review_status,
     write_review_html,
@@ -80,6 +81,50 @@ def test_label_run_rejects_invalid_input(judged_config):
         label_run(config, run="01", label="pass", reviewer="  ")
     with pytest.raises(FileNotFoundError):
         label_run(config, run="99", label="pass", reviewer="x")
+
+
+def test_label_runs_applies_one_verdict_to_many_runs(judged_config):
+    config, _ = judged_config
+    records = label_runs(
+        config,
+        runs=["01", "02", "03"],
+        label="pass",
+        reviewer="expert_a",
+        note="false positive",
+    )
+    assert [record.run for record in records] == ["01", "02", "03"]
+    reloaded = {item.run: item for item in load_records(config)}
+    for run in ("01", "02", "03"):
+        assert reloaded[run].human_label == "pass"
+        assert reloaded[run].human_reviewer == "expert_a"
+        assert reloaded[run].human_note == "false positive"
+    # One labeling decision shares one timestamp.
+    timestamps = {
+        reloaded[run].human_timestamp_utc for run in ("01", "02", "03")
+    }
+    assert len(timestamps) == 1
+    # Unlabeled runs stay untouched.
+    assert reloaded["05"].human_label is None
+
+
+def test_label_runs_deduplicates_and_rejects_missing_all_or_nothing(
+    judged_config,
+):
+    config, _ = judged_config
+    deduped = label_runs(config, runs=["02", "02"], label="pass", reviewer="x")
+    assert [record.run for record in deduped] == ["02"]
+
+    before = {
+        item.run: item.human_label for item in load_records(config)
+    }
+    with pytest.raises(FileNotFoundError, match="99"):
+        label_runs(config, runs=["04", "99"], label="fail", reviewer="x")
+    after = {item.run: item.human_label for item in load_records(config)}
+    # All-or-nothing: even the existing run stays untouched on failure.
+    assert after == before
+
+    with pytest.raises(ValueError):
+        label_runs(config, runs=[], label="pass", reviewer="x")
 
 
 def test_review_status_counts_pending(judged_config):

@@ -24,6 +24,13 @@
   （OpenAI-compatible）、DeepSeek 官方 API（`deepseek-v4-flash-vision-exp`，
   需 `DEEPSEEK_API_KEY`）和 Codex CLI 订阅授权（`codex exec`）；人工复核闭环
   （`qc-label`/`qc-review`）与 benchmark CSV 导出（`qc-export`）。
+- `qc-judge --batch`：一次判读整个 batch，每个 session 使用自己的 `qc_judge`
+  配置；未生成视觉报告的 session 记为 `skipped` 而不中断；在 `batch.yaml`
+  旁输出汇总 JSON 报告与跨 session 分诊 dashboard（FAIL 优先排序，并链接到各
+  session 的人工复核页）。视觉 agent 按 config 去重复用，共享解剖的
+  session 级 reportlet 只判读一次。
+- `qc-label --runs 02,04,05`：一次给多个 run 写入相同人工判定；任一记录缺失时
+  整体拒绝写入（all-or-nothing），并共享同一标注时间戳。
 
 ### Changed
 

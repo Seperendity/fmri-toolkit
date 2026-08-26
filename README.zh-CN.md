@@ -167,13 +167,31 @@ fmri-agent build-qc-report \
 ### 5. 自动 QC 判读（可选）
 
 生成视觉报告后，`qc-judge` 会定量筛查每个 run（FD、standardized DVARS、session 内
-robust-z 异常），并可选地让视觉模型判读渲染出的 reportlet：
+robust-z 异常），并可选地让视觉模型判读渲染出的 reportlet。单 session 模式：
 
 ```bash
 fmri-agent qc-judge  --config <SUBJECT_WORKDIR>/ses-01/pipeline.yaml
 fmri-agent qc-review --config <SUBJECT_WORKDIR>/ses-01/pipeline.yaml
 fmri-agent qc-label  --config <SUBJECT_WORKDIR>/ses-01/pipeline.yaml \
   --run 09 --label pass --reviewer YOUR_NAME
+```
+
+batch 模式一次判读整个被试：每个 session 使用自己的 pipeline 配置（含各自的
+`qc_judge` 阈值与视觉设置），尚未生成视觉报告的 session 记为 `skipped` 而不是失败；
+汇总报告 `batch_qc_judge.json` 和跨 session 分诊页 `batch_qc_dashboard.html`
+写在 `batch.yaml` 旁边，dashboard 中每个 session 名会链接到对应的人工复核页：
+
+```bash
+fmri-agent qc-judge --batch <SUBJECT_WORKDIR>/batch.yaml \
+  [--sessions 01,02] [--skip-visual] [--force]
+```
+
+人工标注支持逗号分隔的批量形式——同一个判定一次写入多个 run 的记录
+（任一 run 缺少记录时整体不写入）：
+
+```bash
+fmri-agent qc-label --config ... --runs 02,04,05 --label pass \
+  --reviewer YOUR_NAME
 ```
 
 视觉 judge 在 session YAML 的 `qc_judge.visual` 下配置：
