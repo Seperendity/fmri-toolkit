@@ -9,6 +9,7 @@ rubric so that verdicts stay comparable across runs.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -93,16 +94,45 @@ with no regional offset."""
 }
 
 
+
+# Opt-in focused evidence: frozen just like the original full mosaics.
+_PAIRED_REGISTRATION = {
+    "title": "BOLD-to-T1 registration",
+    "images": ["run-{run}-bold-to-t1-paired.png"],
+    "rubric": 'You are evaluating BOLD-to-T1 registration from a single comparison image. Both are slice mosaics on the SAME anatomical grid, with identical slice locations and scale. The TOP row is the fixed T1 reference. The BOTTOM row is the registered BOLD reference. Each column is a matched slice pair. In BOTH rows the blue lines are the SAME fixed T1 WHITE-MATTER boundary, not a BOLD-derived outline and not the outer brain/skull boundary. White matter normally lies INSIDE the brain; blue lines need not follow the outer edge. BOLD/T1 contrast differs, and small signal dropouts alone do not establish global misregistration.\n\nExamine the actual pixels before judging. Compare corresponding axial and coronal panels for systematic left/right displacement, the midline and overall location of gray brain tissue relative to the fixed blue contours. Compare sagittal panels for other offsets. Look for asymmetric displacement repeated in multiple central slices: contours extending into background on one side while the BOLD tissue is displaced to the opposite side. Distinguish a consistent global shift from an isolated local dropout. Cite the specific view(s) and spatial mismatch or agreement observed, rather than repeating an acceptance criterion.\n\nFAIL: clear global translation/rotation or orientation error supported by multiple slices. REVIEW: uncertain or localized discrepancy, insufficient visible detail, or missing/unreadable evidence. PASS: the cross-image comparison supports acceptable alignment with no clear global or substantial regional mismatch. Do not infer correctness from the task description or non-registration metrics. Return exactly one JSON object with verdict (PASS/REVIEW/FAIL), confidence (0 to 1, your subjective confidence only), and reason (up to 3 sentences of actual observations).',
+}
+_PAIRED_REGISTRATION["system"] = _PAIRED_REGISTRATION["rubric"]
+
+
+def _definition(checkpoint: str, registration_view: str = "mosaic") -> Dict[str, Any]:
+    if registration_view not in ("mosaic", "paired"):
+        raise ValueError("registration_view must be mosaic or paired")
+    if checkpoint == "bold_to_t1" and registration_view == "paired":
+        return _PAIRED_REGISTRATION
+    return _RUBRICS[checkpoint]
+
+
 def _format_images(patterns: List[str], run: str) -> List[str]:
     return [pattern.format(run=run) for pattern in patterns]
 
 
+def checkpoint_rubric(checkpoint: str, registration_view: str = "mosaic") -> str:
+    return _definition(checkpoint, registration_view)["rubric"]
+
+
+def required_checkpoint_images(checkpoint: str, reportlet_dir: Path, run: str,
+                               registration_view: str = "mosaic") -> List[Path]:
+    return [reportlet_dir / name for name in
+            _format_images(_definition(checkpoint, registration_view)["images"], run)]
+
+
 def resolve_checkpoint_images(
-    checkpoint: str, reportlet_dir: Path, run: str
+    checkpoint: str, reportlet_dir: Path, run: str,
+    registration_view: str = "mosaic",
 ) -> List[Path]:
     """Return existing PNG paths for a checkpoint's required images."""
 
-    definition = _RUBRICS[checkpoint]
+    definition = _definition(checkpoint, registration_view)
     paths: List[Path] = []
     for name in _format_images(definition["images"], run):
         candidate = reportlet_dir / name
@@ -133,6 +163,17 @@ def _format_user_text(
     run: str,
     metrics: Optional[Dict[str, Any]],
 ) -> str:
+    if definition is _PAIRED_REGISTRATION:
+        return "Evaluate the attached registration evidence."
+    # Shared anatomy has no run-specific motion context. The exact prompt is
+    # therefore reusable when the anatomical images are identical across runs.
+    if definition is _RUBRICS["t1_extraction"]:
+        return f"""Checkpoint: {definition['title']}
+
+{definition['rubric']}
+
+Inspect the attached image(s) and reply with exactly one JSON object:
+{{"verdict": "...", "confidence": ..., "reason": "..."}}"""
     return f"""Checkpoint: {definition['title']}
 Subject {subject}, session {session}, run {run}.{_format_metrics_block(metrics)}
 
@@ -150,10 +191,11 @@ def build_messages(
     run: str,
     metrics: Optional[Dict[str, Any]] = None,
     image_paths: List[Path] = (),
+    registration_view: str = "mosaic",
 ) -> List[Dict[str, Any]]:
     """Build an OpenAI-compatible multimodal chat payload."""
 
-    definition = _RUBRICS[checkpoint]
+    definition = _definition(checkpoint, registration_view)
     user_text = _format_user_text(
         definition, subject=subject, session=session, run=run, metrics=metrics
     )
@@ -166,7 +208,7 @@ def build_messages(
             }
         )
     return [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": definition.get("system", SYSTEM_PROMPT)},
         {"role": "user", "content": content},
     ]
 
@@ -178,6 +220,7 @@ def build_flat_prompt(
     session: str,
     run: str,
     metrics: Optional[Dict[str, Any]] = None,
+    registration_view: str = "mosaic",
 ) -> str:
     """Build the same judge contract as one flat text prompt.
 
@@ -186,11 +229,12 @@ def build_flat_prompt(
     attached out-of-band by the caller.
     """
 
-    definition = _RUBRICS[checkpoint]
+    definition = _definition(checkpoint, registration_view)
     user_text = _format_user_text(
         definition, subject=subject, session=session, run=run, metrics=metrics
     )
-    return f"{SYSTEM_PROMPT}\n\n---\n\n{user_text}"
+    system = definition.get("system", SYSTEM_PROMPT)
+    return f"{system}\n\n---\n\n{user_text}"
 
 
 def _image_data_url(path: Path) -> str:
@@ -261,7 +305,7 @@ def parse_judge_response(text: str, checkpoint: str) -> Dict[str, Any]:
     if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
         raise ValueError(f"invalid confidence value: {confidence!r}")
     confidence = float(confidence)
-    if confidence < 0.0 or confidence > 1.0:
+    if not math.isfinite(confidence) or confidence < 0.0 or confidence > 1.0:
         raise ValueError(f"confidence out of range: {confidence}")
     reason = payload.get("reason")
     if reason is not None:

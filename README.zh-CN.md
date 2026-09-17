@@ -215,8 +215,26 @@ qc_judge:
 - `codex`：调用本地已安装且已登录的 Codex CLI（`codex login`），可直接使用
   ChatGPT/Codex 订阅额度而无需 API key；仅当需要固定模型时才设置 `model:`。
 
+BOLD–T1 可选用已完成小样本检查的对应切面模式：在 `qc_judge.visual` 下设置
+`registration_view: paired`、`enable_thinking: true`、`max_tokens: 8192`
+（推理开关仅支持 `provider: vllm`）。先重新生成 QC 报告，产生
+`run-XX-bold-to-t1-paired.png`；缺少该图时不会退回旧拼图。默认仍为
+`mosaic`、关闭推理、512 输出 token。上述设置参与缓存身份，实际配对图与判据
+均冻结供复核；输出截断记为 ERROR。该视图只检查三个对应切面，尚未验证对全部
+局部配准缺陷的覆盖，实测结果和限制见试验计划。
+
+QC 报告还包含独立的配准信号支持检查：统计固定白质位于 BOLD 信号支持区之外的比例和距离，
+并生成带全局上下文的异常 ROI 图。它会校验毫米单位与物理网格；信号脱落也可导致异常，
+因此默认只提供描述性证据。开发集拟合的复核阈值和与 VLM 的组合规则目前仅在隔离试验中使用，
+未接入正式自动放行；见[QC 试验计划](docs/development/qc-uncertainty-v1-plan.md)。
+
 agent 只负责筛查：FAIL/REVIEW 必须通过 `qc-label` 由人工确认，所有记录保留 reviewer
 provenance，供后续一致性分析导出（`fmri-agent qc-export`）。
+
+需要独立标注配准质量时，使用 `qc-review --config ... --blind --checkpoint bold_to_t1`。
+页面展示全部案例的冻结证据，不包含模型结论；按页面附带的证据 ID 进行检查点标注，
+并通过 `qc-export --config ... --format annotations` 导出多专家原始事件。
+具体命令和当前实现边界见[QC 试验计划](docs/development/qc-uncertainty-v1-plan.md#7-当前可用功能与试用方法)。
 
 ### 6. 选择 GLM 范围
 

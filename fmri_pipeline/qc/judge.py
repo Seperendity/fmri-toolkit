@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from .anomaly import detect_session_anomalies
+from .annotations import migrate_legacy, read_events, refresh_compatibility
+from .evidence import file_digest, fingerprint, freeze_evidence, source_identity, write_once
 from .decision import (
     ANOMALY_Z_THRESHOLD,
     DEFAULT_THRESHOLDS,
@@ -29,7 +31,7 @@ from .decision import (
 from .metrics import compute_standardized_dvars
 
 JUDGE_DIRNAME = "qc_judge"
-RECORD_SCHEMA_VERSION = 1
+RECORD_SCHEMA_VERSION = 2
 
 VisualAgent = Callable[[Mapping[str, Any]], List[VisualFinding]]
 
@@ -179,6 +181,7 @@ def judge_session(
 
     # First pass: collect quantitative metrics for every run.
     quantitative: Dict[str, Dict[str, Any]] = {}
+    source_digests: Dict[str, Any] = {}
     structural_notes: Dict[str, List[str]] = {}
     for run in run_labels:
         entry = stored_runs.get(run)
@@ -204,6 +207,8 @@ def judge_session(
                 }
             )
         mc_path = _motion_corrected_path(preproc_dir, subject, session, run)
+        source_digests[run] = {"path": str(mc_path),
+                               "sha256": file_digest(mc_path) if mc_path.is_file() else None}
         if mc_path.exists():
             try:
                 _, _, dvars_metrics = compute_standardized_dvars(mc_path)
@@ -229,13 +234,55 @@ def judge_session(
         z_threshold=float(anomaly_z_threshold),
     )
 
+    from ..agents import qc_prompt
+
+    checkpoints = list(getattr(visual_agent, "checkpoints", qc_prompt.CHECKPOINTS))
+    registration_view = getattr(visual_agent, "registration_view", "mosaic")
+    identity_method = getattr(visual_agent, "cache_identity", None)
+    agent_identity = identity_method() if callable(identity_method) else None
+    cacheable = skip_visual or (agent_identity is not None and
+                               agent_identity.get("model") != "codex-exec-default")
+    implementation = source_identity()
     records: List[QCRecord] = []
     for run in run_labels:
         record_path = output_dir / f"run-{run}.json"
-        if not force and record_path.exists():
-            existing = QCRecord.load(record_path)
-            records.append(existing)
+        previous = QCRecord.load(record_path) if record_path.exists() else None
+        evidence, frozen_dir = freeze_evidence(
+            output_dir, qc_dir / "reportlets" / subject / session, run, checkpoints,
+            registration_view=registration_view
+        )
+        evidence_id = fingerprint({
+            "checkpoints": {key: value["evidence_id"] for key, value in evidence.items()},
+            "metrics": quantitative[run], "source": source_digests[run],
+        })
+        decision_inputs = {
+            "subject": subject, "session": session, "run": run,
+            "run_selection": run_labels, "quantitative": quantitative,
+            "sources": source_digests, "visual_payload": payload,
+            "evidence_id": evidence_id, "skip_visual": skip_visual,
+            "agent": agent_identity, "thresholds": effective_thresholds,
+            "anomaly_z_threshold": anomaly_z_threshold,
+            "min_anomaly_group_size": min_anomaly_group_size,
+            "implementation": implementation,
+            "prompts": {checkpoint: qc_prompt.build_flat_prompt(
+                checkpoint, subject=subject, session=session, run=run,
+                metrics=quantitative[run], registration_view=registration_view
+            ) for checkpoint in checkpoints},
+        }
+        decision_id = fingerprint(decision_inputs)
+        reusable = previous is not None and previous.provenance.get("decision_id") == decision_id
+        if reusable and not skip_visual:
+            reusable = bool(previous.visual) and all(
+                finding.verdict.value not in ("ERROR", "NOT_AVAILABLE")
+                for finding in previous.visual
+            )
+        if not force and cacheable and reusable:
+            refresh_compatibility(previous, read_events(output_dir))
+            records.append(previous)
             continue
+        inputs_path = output_dir / "inputs" / f"{decision_id}.json"
+        write_once(inputs_path, json.dumps(decision_inputs, indent=2,
+                                          ensure_ascii=False).encode("utf-8"))
 
         metrics = quantitative[run]
         anomaly_result = anomalies[run]
@@ -262,7 +309,8 @@ def judge_session(
                 "run": run,
                 "qc_dir": qc_dir,
                 "metrics": metrics,
-                "reportlet_dir": qc_dir / "reportlets" / subject / session,
+                "reportlet_dir": frozen_dir,
+                "force": force,
             }
             findings = list(visual_agent(context))
 
@@ -279,6 +327,10 @@ def judge_session(
 
         provenance = dict(provenance_base)
         provenance["visual_payload_generated_at"] = payload.get("generated_at")
+        provenance.update(evidence=evidence, evidence_id=evidence_id,
+                          decision_id=decision_id, implementation=implementation,
+                          inputs_snapshot=str(inputs_path.relative_to(output_dir)),
+                          agent_settings=agent_identity)
 
         record = QCRecord(
             subject=subject,
@@ -292,12 +344,17 @@ def judge_session(
             thresholds=dict(effective_thresholds),
             provenance=provenance,
         )
-        if record_path.exists():
-            previous = QCRecord.load(record_path)
-            record.human_label = previous.human_label
-            record.human_reviewer = previous.human_reviewer
-            record.human_note = previous.human_note
-            record.human_timestamp_utc = previous.human_timestamp_utc
+        if previous is not None:
+            old_bytes = record_path.read_bytes()
+            history_id = fingerprint(previous.to_dict())
+            write_once(output_dir / "history" / f"run-{run}-{history_id}.json", old_bytes)
+            migrate_legacy(output_dir, [previous])
+            if previous.provenance.get("evidence_id") == evidence_id:
+                record.human_label = previous.human_label
+                record.human_reviewer = previous.human_reviewer
+                record.human_note = previous.human_note
+                record.human_timestamp_utc = previous.human_timestamp_utc
+        refresh_compatibility(record, read_events(output_dir))
         record.save(record_path)
         records.append(record)
 

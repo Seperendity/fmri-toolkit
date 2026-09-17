@@ -745,6 +745,9 @@ class PipelineConfig:
                     "timeout_seconds",
                     "max_retries",
                     "concurrency",
+                    "registration_view",
+                    "enable_thinking",
+                    "max_tokens",
                     "checkpoints",
                     "seed",
                 }
@@ -754,6 +757,16 @@ class PipelineConfig:
                     "unknown fields in qc_judge.visual: "
                     + ", ".join(unknown_visual)
                 )
+            if visual.get("registration_view", "mosaic") not in ("mosaic", "paired"):
+                raise ConfigError("qc_judge.visual.registration_view must be mosaic or paired")
+            if not isinstance(visual.get("enable_thinking", False), bool):
+                raise ConfigError("qc_judge.visual.enable_thinking must be a boolean")
+            max_tokens = visual.get("max_tokens", 512)
+            if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens < 1:
+                raise ConfigError("qc_judge.visual.max_tokens must be a positive integer")
+            if (visual.get("enable_thinking", False) and
+                    str(visual.get("provider", "vllm")).strip().lower() != "vllm"):
+                raise ConfigError("qc_judge.visual.enable_thinking requires provider vllm")
             provider = visual.get("provider")
             if provider is not None and str(provider).strip().lower() not in (
                 "vllm",

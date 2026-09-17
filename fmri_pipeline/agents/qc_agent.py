@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterator, List, Mapping, Optional
 
 from ..qc.decision import CheckpointVerdict, VisualFinding
+from ..qc.evidence import file_digest, fingerprint, image_problem
 from . import qc_prompt
 
 
@@ -83,6 +84,9 @@ class QwenVisualAgent:
         checkpoints: Optional[List[str]] = None,
         seed: int = DEFAULT_SEED,
         concurrency: int = 1,
+        registration_view: str = "mosaic",
+        enable_thinking: bool = False,
+        max_tokens: int = 512,
     ) -> None:
         provider = str(provider).strip().lower()
         if provider not in PROVIDER_DEFAULTS:
@@ -91,6 +95,17 @@ class QwenVisualAgent:
                 f"{', '.join(sorted(PROVIDER_DEFAULTS))}"
             )
         defaults = PROVIDER_DEFAULTS[provider]
+        if registration_view not in ("mosaic", "paired"):
+            raise ValueError("registration_view must be mosaic or paired")
+        if not isinstance(enable_thinking, bool):
+            raise ValueError("enable_thinking must be a boolean")
+        if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens < 1:
+            raise ValueError("max_tokens must be a positive integer")
+        if enable_thinking and provider != "vllm":
+            raise ValueError("enable_thinking is supported only by the vllm provider")
+        self.registration_view = registration_view
+        self.enable_thinking = enable_thinking
+        self.max_tokens = max_tokens
         self.provider = provider
         self.base_url = (
             str(base_url if base_url else defaults["base_url"] or "").rstrip("/")
@@ -120,17 +135,23 @@ class QwenVisualAgent:
         metrics = context.get("metrics") or {}
 
         def evaluate(checkpoint: str) -> VisualFinding:
-            image_paths = qc_prompt.resolve_checkpoint_images(
-                checkpoint, reportlet_dir, run
+            image_paths = qc_prompt.required_checkpoint_images(
+                checkpoint, reportlet_dir, run, self.registration_view
             )
-            if not image_paths:
+            problems = [(path.name, image_problem(path)) for path in image_paths]
+            problems = [(name, problem) for name, problem in problems if problem]
+            if problems:
                 return VisualFinding(
                     checkpoint=checkpoint,
                     verdict=CheckpointVerdict.NOT_AVAILABLE,
-                    reason="no QC image found for this checkpoint",
+                    reason="required QC evidence unavailable: " + "; ".join(
+                        f"{name}: {problem}" for name, problem in problems
+                    ),
                     model=self.model_name,
+                    images=[path.name for path in image_paths],
+                    provenance={"attempted_calls": 0, "cache_hit": False},
                 )
-            if checkpoint in SESSION_LEVEL_CHECKPOINTS:
+            if checkpoint in SESSION_LEVEL_CHECKPOINTS and not context.get("force"):
                 cached = self._cached_finding(checkpoint, image_paths)
                 if cached is not None:
                     return cached
@@ -155,21 +176,28 @@ class QwenVisualAgent:
 
     # -- internals ------------------------------------------------------
 
-    @staticmethod
-    def _images_key(checkpoint: str, image_paths: List[Path]) -> str:
-        import hashlib
+    def cache_identity(self) -> Dict[str, Any]:
+        """Effective inference settings, without credentials or URL secrets."""
+        return {
+            "agent": f"{type(self).__module__}.{type(self).__qualname__}",
+            "provider": self.provider, "model": self.model_name,
+            "endpoint_sha256": fingerprint(self.base_url), "seed": self.seed,
+            "temperature": 0.0, "max_tokens": self.max_tokens,
+            "registration_view": self.registration_view,
+            "timeout_seconds": self.timeout_seconds, "max_retries": self.max_retries,
+            "checkpoints": list(self.checkpoints),
+            "enable_thinking": self.enable_thinking if self.provider == "vllm" else None,
+        }
 
-        digest = hashlib.sha256()
-        digest.update(checkpoint.encode("utf-8"))
-        for path in sorted(image_paths):
-            digest.update(str(path).encode("utf-8"))
-            try:
-                stat = path.stat()
-                digest.update(str(stat.st_mtime_ns).encode("utf-8"))
-                digest.update(str(stat.st_size).encode("utf-8"))
-            except OSError:
-                continue
-        return digest.hexdigest()
+    def _images_key(self, checkpoint: str, image_paths: List[Path]) -> str:
+        # Only run-independent anatomical prompts enter this cache.
+        prompt = qc_prompt.build_flat_prompt(
+            checkpoint, subject="", session="", run="", metrics={},
+            registration_view=self.registration_view
+        )
+        return fingerprint({"checkpoint": checkpoint, "prompt": prompt,
+                            "agent": self.cache_identity(),
+                            "images": [file_digest(path) for path in image_paths]})
 
     def _cached_finding(
         self, checkpoint: str, image_paths: List[Path]
@@ -179,15 +207,10 @@ class QwenVisualAgent:
         )
         if finding is None:
             return None
-        # Return a copy so per-run records never share mutable state.
-        return VisualFinding(
-            checkpoint=finding.checkpoint,
-            verdict=finding.verdict,
-            confidence=finding.confidence,
-            reason=finding.reason,
-            model=finding.model,
-            images=list(finding.images),
-        )
+        # Independent copy; cached reuse does not count as another model call.
+        result = VisualFinding.from_dict(finding.to_dict())
+        result.provenance.update(cache_hit=True, attempted_calls=0, elapsed_seconds=0.0)
+        return result
 
     def _store_in_cache(
         self,
@@ -195,7 +218,8 @@ class QwenVisualAgent:
         image_paths: List[Path],
         finding: VisualFinding,
     ) -> None:
-        self._session_cache[self._images_key(checkpoint, image_paths)] = finding
+        if finding.verdict not in (CheckpointVerdict.ERROR, CheckpointVerdict.NOT_AVAILABLE):
+            self._session_cache[self._images_key(checkpoint, image_paths)] = finding
 
     def _judge_checkpoint(
         self,
@@ -214,6 +238,7 @@ class QwenVisualAgent:
                 session=session,
                 run=run,
                 metrics=dict(metrics),
+                registration_view=self.registration_view,
             )
             messages = None
         else:
@@ -224,8 +249,16 @@ class QwenVisualAgent:
                 session=session,
                 run=run,
                 metrics=dict(metrics),
+                registration_view=self.registration_view,
                 image_paths=image_paths,
             )
+        request_prompt = qc_prompt.build_flat_prompt(
+            checkpoint, subject=subject, session=session, run=run, metrics=dict(metrics),
+            registration_view=self.registration_view
+        )
+        request_id = fingerprint({"prompt": request_prompt, "agent": self.cache_identity(),
+                                  "images": [file_digest(path) for path in image_paths]})
+        started = time.monotonic()
         last_error: Optional[str] = None
         for attempt in range(self.max_retries + 1):
             try:
@@ -241,6 +274,10 @@ class QwenVisualAgent:
                     reason=payload.get("reason"),
                     model=self.model_name,
                     images=[path.name for path in image_paths],
+                    provenance={"request_id": request_id, "prompt": request_prompt,
+                                "settings": self.cache_identity(), "cache_hit": False,
+                                "attempted_calls": attempt + 1,
+                                "elapsed_seconds": time.monotonic() - started},
                 )
             except (ValueError, RuntimeError) as error:
                 last_error = str(error)
@@ -252,6 +289,10 @@ class QwenVisualAgent:
             reason=f"judge failed after {self.max_retries + 1} attempts: {last_error}",
             model=self.model_name,
             images=[path.name for path in image_paths],
+            provenance={"request_id": request_id, "prompt": request_prompt,
+                        "settings": self.cache_identity(), "cache_hit": False,
+                        "attempted_calls": self.max_retries + 1,
+                        "elapsed_seconds": time.monotonic() - started},
         )
 
     def _chat(self, messages: List[Dict[str, Any]]) -> str:
@@ -259,12 +300,12 @@ class QwenVisualAgent:
             "model": self.model_name,
             "messages": messages,
             "temperature": 0.0,
-            "max_tokens": 512,
+            "max_tokens": self.max_tokens,
             "seed": self.seed,
         }
         if self.provider == "vllm":
             # vLLM-specific extension; hosted APIs reject unknown fields.
-            payload["chat_template_kwargs"] = {"enable_thinking": False}
+            payload["chat_template_kwargs"] = {"enable_thinking": self.enable_thinking}
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -291,7 +332,10 @@ class QwenVisualAgent:
             # checkpoint to an ERROR finding for human review.
             raise RuntimeError(f"{self.provider} connection failed: {error}") from error
         try:
-            message = body["choices"][0]["message"]
+            choice = body["choices"][0]
+            if choice.get("finish_reason") == "length":
+                raise RuntimeError(f"{self.provider} response truncated at the output token limit")
+            message = choice["message"]
         except (KeyError, IndexError, TypeError) as error:
             raise RuntimeError(f"unexpected {self.provider} response shape") from error
         content = message.get("content")
@@ -415,4 +459,7 @@ def build_visual_agent_from_config(visual_config: Mapping[str, Any]) -> QwenVisu
         checkpoints=list(checkpoints) if checkpoints else None,
         seed=int(visual_config.get("seed", DEFAULT_SEED)),
         concurrency=int(visual_config.get("concurrency", 1)),
+        registration_view=visual_config.get("registration_view", "mosaic"),
+        enable_thinking=visual_config.get("enable_thinking", False),
+        max_tokens=visual_config.get("max_tokens", 512),
     )

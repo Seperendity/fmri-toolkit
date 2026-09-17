@@ -50,11 +50,7 @@ def _make_reportlets(tmp_path: Path, run: str = "01") -> Path:
     reportlet_dir = tmp_path / "reportlets" / "sub-01" / "ses-01"
     reportlet_dir.mkdir(parents=True)
     # Minimal valid PNG (1x1 pixel).
-    png = bytes.fromhex(
-        "89504e470d0a1a0a0000000d494844520000000100000001080600000"
-        "01f15c4890000000d49444154789c6260000000060005"
-        "27de3bbb0000000049454e44ae426082"
-    )
+    png = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63606060f80f00010401005fe5c34b0000000049454e44ae426082")
     (reportlet_dir / "anat-brain-extraction.png").write_bytes(png)
     for name in (
         f"run-{run}-bold-to-t1-fixed.png",
@@ -213,7 +209,10 @@ def test_agent_concurrency_preserves_order_and_results(tmp_path):
         item.checkpoint for item in serial_findings
     ]
     for left, right in zip(parallel_findings, serial_findings):
-        assert left.to_dict() == right.to_dict()
+        left_data, right_data = left.to_dict(), right.to_dict()
+        assert left_data["provenance"].pop("elapsed_seconds") >= 0
+        assert right_data["provenance"].pop("elapsed_seconds") >= 0
+        assert left_data == right_data
 
 
 def test_agent_retries_then_errors_on_garbage(tmp_path):
@@ -459,3 +458,45 @@ def test_factory_accepts_provider_casing_and_rejects_unknown():
         build_visual_agent_from_config({"provider": "nope"})
     with pytest.raises(ValueError):
         QwenVisualAgent(provider="nope")
+
+
+def test_paired_view_requires_its_own_evidence_and_sends_frozen_image(tmp_path, monkeypatch):
+    import base64
+    from fmri_pipeline.qc.evidence import freeze_evidence, verified_snapshot
+
+    images = _make_reportlets(tmp_path)
+    captured = {}
+    _capture_urlopen(monkeypatch, captured, {"verdict": "FAIL", "confidence": 0.8, "reason": "offset"})
+    agent = build_visual_agent_from_config({
+        "checkpoints": ["bold_to_t1"], "registration_view": "paired",
+        "enable_thinking": True, "max_tokens": 8192, "max_retries": 0,
+    })
+    # Old mosaics cannot silently satisfy the new evidence contract.
+    assert agent(_context(tmp_path))[0].verdict is CheckpointVerdict.NOT_AVAILABLE
+    assert not captured
+    paired = images / "run-01-bold-to-t1-paired.png"
+    paired.write_bytes((images / "run-01-bold-to-t1-fixed.png").read_bytes())
+    evidence, frozen = freeze_evidence(tmp_path / "judge", images, "01", ["bold_to_t1"], registration_view="paired")
+    paired.unlink()  # Only the frozen bytes should be needed from here.
+    context = {**_context(tmp_path), "reportlet_dir": frozen}
+    finding = agent(context)[0]
+    assert finding.verdict is CheckpointVerdict.FAIL
+    payload = captured["payload"]
+    assert payload["chat_template_kwargs"] == {"enable_thinking": True}
+    assert payload["max_tokens"] == 8192
+    content = payload["messages"][1]["content"]
+    assert len(content) == 2 and "mean_fd_mm" not in content[0]["text"]
+    assert base64.b64decode(content[1]["image_url"]["url"].split(",")[1]) == verified_snapshot(tmp_path / "judge", evidence["bold_to_t1"])[0].read_bytes()
+    assert finding.provenance["settings"]["registration_view"] == "paired"
+
+
+def test_truncated_response_never_becomes_pass(tmp_path, monkeypatch):
+    _make_reportlets(tmp_path)
+    def fake_urlopen(request, timeout):
+        return _FakeResponse({"choices": [{"finish_reason": "length", "message": {
+            "content": '{"verdict":"PASS","confidence":0.9,"reason":"looks good"}'
+        }}]})
+    monkeypatch.setattr(qc_agent_module.urllib.request, "urlopen", fake_urlopen)
+    finding = QwenVisualAgent(checkpoints=["bold_to_t1"], max_retries=0)(_context(tmp_path))[0]
+    assert finding.verdict is CheckpointVerdict.ERROR
+    assert "truncated" in finding.reason

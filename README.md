@@ -258,9 +258,34 @@ qc_judge:
   so ChatGPT/Codex subscription access works without an API key; set
   `model:` only to pin a specific Codex model.
 
+For an exploratory BOLD-to-T1 check with matched, enlarged slices, add
+`registration_view: paired`, `enable_thinking: true`, and `max_tokens: 8192`
+under `qc_judge.visual` (the thinking switch requires `provider: vllm`).
+Regenerate QC reports first to create `run-XX-bold-to-t1-paired.png`;
+missing paired evidence is not replaced by the old mosaics. The default remains
+`mosaic`, thinking off, and 512 output tokens. All three settings participate
+in cache identity; paired images and their rubric are frozen for review.
+Output truncation becomes ERROR rather than an accepted verdict. This optional
+view checks three matched slices and is not a validated screen for every local
+registration defect; see the pilot plan for measured results and limitations.
+
+QC reports also include independent registration signal-support metrics and a
+bounded ROI view with full-slice context. The check validates physical grids and
+millimetre units, then measures fixed white matter without nearby BOLD signal.
+Dropout and limited coverage can also cause discrepancies, so these are descriptive
+evidence. Development-fitted review thresholds and VLM combination rules are
+currently evaluated only in isolated experiments, not used for automatic release.
+See the [QC pilot plan](docs/development/qc-uncertainty-v1-plan.md).
+
 The agent only screens runs. FAIL/REVIEW verdicts require human confirmation
 through `qc-label`, and every record keeps reviewer provenance for later
 agreement analysis (`fmri-agent qc-export`).
+
+For independent registration annotations, use `qc-review --config ... --blind --checkpoint bold_to_t1`.
+The page includes every case using frozen evidence and omits model judgments. Label with the
+page's evidence ID; `qc-export --config ... --format annotations` exports all expert events
+without overwriting previous opinions. See the [QC pilot plan](docs/development/qc-uncertainty-v1-plan.md)
+for commands and current implementation boundaries.
 
 ### 6. Choose the GLM Scope
 

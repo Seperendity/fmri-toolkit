@@ -24,11 +24,7 @@ from fmri_pipeline.qc.review import (
 
 from test_qc_judge import _seed_dataset, minimal_config
 
-_PNG_1PX = bytes.fromhex(
-    "89504e470d0a1a0a0000000d494844520000000100000001080600000"
-    "01f15c4890000000d49444154789c6260000000060005"
-    "27de3bbb0000000049454e44ae426082"
-)
+_PNG_1PX = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63606060f80f00010401005fe5c34b0000000049454e44ae426082")
 
 
 def _make_reportlet_pngs(config, runs):
@@ -52,6 +48,7 @@ def judged_config(tmp_path):
     data = minimal_config(tmp_path, runs=list(fd_by_run))
     data = _seed_dataset(tmp_path, data, fd_by_run)
     config = PipelineConfig.from_dict(data)
+    _make_reportlet_pngs(config, list(fd_by_run))
     summary = judge_session(config, skip_visual=True)
     return config, summary
 

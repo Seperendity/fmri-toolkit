@@ -18,9 +18,11 @@ classifiers = [
 ]
 dependencies = [
   "numpy",
+  "scipy",
   "PyYAML",
   "nibabel",
   "matplotlib",
+  "Pillow",
   "nilearn",
 ]
 

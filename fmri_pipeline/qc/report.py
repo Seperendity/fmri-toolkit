@@ -463,6 +463,113 @@ def _plot_registration_mosaic(
     return _save_figure(figure, path)
 
 
+
+def _plot_registration_paired(
+    fixed: np.ndarray,
+    moving: np.ndarray,
+    white_matter: np.ndarray,
+    path: Path,
+    *,
+    moving_limits: Optional[Tuple[float, float]] = None,
+) -> Path:
+    """Focused matched slices for visual judging; full mosaics remain available.
+
+    Cuts depend only on the fixed anatomy, never on a model answer or defect.
+    Both rows use the same fixed WM contour and voxel coordinates. The optional
+    display limits keep controlled perturbation experiments paired in contrast.
+    """
+    if fixed.shape != moving.shape or fixed.shape != white_matter.shape:
+        raise ValueError("paired registration images must share a grid")
+    cuts = _cut_indices(fixed)
+    views = ((2, "Axial", 4), (1, "Coronal", 3), (0, "Sagittal", 3))
+    limits = (_positive_limits(fixed),
+              moving_limits if moving_limits is not None else _positive_limits(moving))
+    figure, axes = plt.subplots(2, 3, figsize=(10, 7), layout="constrained")
+    for row, volume in enumerate((fixed, moving)):
+        for column, (image_axis, label, cut) in enumerate(views):
+            axis = axes[row, column]
+            index = cuts[image_axis][cut]
+            axis.imshow(_slice(volume, image_axis, index), cmap="gray",
+                        vmin=limits[row][0], vmax=limits[row][1], interpolation="nearest")
+            plane = _slice(white_matter > 0.5, image_axis, index)
+            if np.any(plane):
+                axis.contour(plane, levels=[0.5], colors=["#0000ff"], linewidths=0.5)
+            axis.set_title(("T1 fixed" if row == 0 else "BOLD moving") + " / " + label)
+            axis.set_axis_off()
+    # Match the evaluated 150-dpi PNG exactly; report SVG is a separate view.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        # Save the judge input first: constrained_layout may adjust axes on
+        # successive draws, so exporting SVG must not alter the evaluated PNG.
+        png_path = path if path.suffix.lower() == ".png" else path.with_suffix(".png")
+        figure.savefig(png_path, dpi=150)
+        if path.suffix.lower() != ".png":
+            figure.savefig(path, dpi=150, metadata={"Date": None})
+    finally:
+        plt.close(figure)
+    return path
+
+
+
+def _plot_registration_geometry(
+    fixed: np.ndarray, moving: np.ndarray, white_matter: np.ndarray,
+    geometry: Any, path: Path, *, region_index: int = 0,
+) -> Path:
+    """Render a bounded, deterministic region with both local and global context.
+
+    Only regions returned by the geometry check may be selected. Red points
+    indicate absent signal support, not a confirmed registration failure.
+    """
+    if region_index < 0 or region_index >= max(1, len(geometry.regions)):
+        raise ValueError("geometry region index is out of range")
+    if geometry.regions:
+        region = geometry.regions[region_index]
+        lower, upper = (np.asarray(v) for v in region["bounds_voxel"])
+        center = region["center_voxel"]
+    else:
+        lower, upper = np.zeros(3, dtype=int), np.asarray(fixed.shape)
+        center = (np.asarray(fixed.shape) // 2).tolist()
+    bounds = tuple(slice(int(lo), int(hi)) for lo, hi in zip(lower, upper))
+    step = geometry.metrics["settings"]["sample_step"]
+    # Restore sampled markers for visualization only; metrics use the original
+    # decimated grid and never this nearest-neighbour display expansion.
+    missing = geometry.unsupported_wm
+    for axis in range(3):
+        missing = np.repeat(missing, step, axis=axis)
+    missing = missing[tuple(slice(0, n) for n in fixed.shape)]
+    limits = (_positive_limits(fixed), _positive_limits(moving))
+    figure, axes = plt.subplots(3, 3, figsize=(10, 10), layout="constrained")
+    from matplotlib.patches import Rectangle
+    for column, (image_axis, name) in enumerate(((2, "Axial"), (1, "Coronal"), (0, "Sagittal"))):
+        index = int(center[image_axis])
+        local_index = index - int(lower[image_axis])
+        for row, volume in enumerate((fixed, moving)):
+            ax = axes[row, column]
+            ax.imshow(_slice(volume[bounds], image_axis, local_index), cmap="gray",
+                      vmin=limits[row][0], vmax=limits[row][1], interpolation="nearest")
+            wm_plane = _slice(white_matter[bounds] > 0.5, image_axis, local_index)
+            if np.any(wm_plane):
+                ax.contour(wm_plane, levels=[0.5], colors=["#3388ff"], linewidths=0.6)
+            if row == 1:
+                bad = _slice(missing[bounds], image_axis, local_index)
+                ax.imshow(np.ma.masked_where(~bad, bad), cmap="Reds", vmin=0, vmax=1, alpha=0.7)
+            ax.set_title(("T1 ROI" if row == 0 else "BOLD ROI / unsupported WM") + " / " + name, fontsize=9)
+            ax.set_axis_off()
+        ax = axes[2, column]
+        ax.imshow(_slice(moving, image_axis, index), cmap="gray", vmin=limits[1][0], vmax=limits[1][1])
+        # _slice uses rot90: the first remaining voxel axis is horizontal and
+        # the second is reversed vertically in the displayed plane.
+        remaining = [i for i in range(3) if i != image_axis]
+        horizontal, vertical = remaining
+        ax.add_patch(Rectangle((lower[horizontal] - 0.5, fixed.shape[vertical] - upper[vertical] - 0.5),
+                               upper[horizontal] - lower[horizontal], upper[vertical] - lower[vertical],
+                               fill=False, edgecolor="red", linewidth=1))
+        ax.set_title("Full BOLD / selected ROI", fontsize=9)
+        ax.set_axis_off()
+    figure.suptitle("Signal-support discrepancy: inspect cause; red is not a failure label", fontsize=10)
+    return _save_figure(figure, path)
+
+
 def _voxel_shift_metrics(
     background: np.ndarray, voxel_shift: np.ndarray
 ) -> Dict[str, Any]:
@@ -1483,6 +1590,52 @@ def write_preprocessing_qc_report(
         )
         if comparison_paths:
             generated_paths.extend(comparison_paths)
+
+        def build_paired_registration() -> Path:
+            fixed, moving = _canonical_pair(t1_brain, registered_reference)
+            return _plot_registration_paired(
+                fixed, moving, _canonical_volume(wm_mask),
+                reportlet_dir / f"run-{run}-bold-to-t1-paired.svg",
+            )
+
+        path = _safe_reportlet(
+            reportlets, warnings, section=section,
+            title="BOLD-to-T1 matched detail",
+            description=("Matched axial, coronal and sagittal slices: T1 above BOLD. "
+                         "Blue lines mark the fixed T1 white-matter boundary, "
+                         "not the outer brain edge. Full mosaics are retained above."),
+            inputs=(t1_brain, wm_mask, registered_reference),
+            build=build_paired_registration,
+        )
+        if path:
+            generated_paths.append(path)
+
+        def build_registration_geometry() -> Path:
+            from .geometry import compute_registration_geometry, load_registration_volumes
+            fixed, moving, white_matter, affine = load_registration_volumes(
+                t1_brain, registered_reference, wm_mask
+            )
+            geometry = compute_registration_geometry(fixed, moving, white_matter, affine)
+            run_payload["registration_geometry"] = {
+                **geometry.metrics, "regions": geometry.regions,
+                "interpretation": "Descriptive signal-support check; not an automatic pass/fail.",
+            }
+            return _plot_registration_geometry(
+                fixed, moving, white_matter, geometry,
+                reportlet_dir / f"run-{run}-registration-geometry.svg",
+            )
+
+        path = _safe_reportlet(
+            reportlets, warnings, section=section,
+            title="Registration signal-support geometry",
+            description=("Fixed white matter outside BOLD signal support is highlighted in red. "
+                         "A selected region is shown with T1/BOLD detail and full-slice context. "
+                         "Discrepancy may reflect misregistration, dropout or coverage; "
+                         "these descriptive metrics do not automatically release or reject a run."),
+            inputs=(t1_brain, wm_mask, registered_reference), build=build_registration_geometry,
+        )
+        if path:
+            generated_paths.append(path)
 
         path = _safe_reportlet(
             reportlets,

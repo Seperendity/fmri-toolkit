@@ -244,9 +244,30 @@ def test_visual_qc_report_is_self_contained_and_covers_preprocessing_stages(
     assert "Head motion and framewise displacement" in html_report
     assert "Susceptibility distortion field" in html_report
     assert "BOLD-to-T1 registration" in html_report
+    assert "BOLD-to-T1 matched detail" in html_report
+    assert list(qc_dir.rglob("run-01-bold-to-t1-paired.png"))
     assert "FreeSurfer surface reconstruction" in html_report
     assert "Projected surface tSNR (fsaverage5)" in html_report
     assert "flickerAnimation" in html_report
     assert "Temporal signals and carpet plot" in html_report
     assert "Visual review required" in html_report
     assert "src=\"http" not in html_report
+
+
+def test_paired_registration_png_is_identical_with_svg_export(tmp_path):
+    from PIL import Image
+    from fmri_pipeline.qc.report import _plot_registration_paired
+
+    fixed = np.zeros((20, 24, 28), dtype=np.float32)
+    fixed[3:-3, 3:-3, 3:-3] = 100
+    moving = np.roll(fixed, 2, axis=0)
+    wm = np.zeros_like(fixed)
+    wm[5:-5, 5:-5, 5:-5] = 1
+    png = tmp_path / "direct.png"
+    svg = tmp_path / "report.svg"
+    _plot_registration_paired(fixed, moving, wm, png)
+    _plot_registration_paired(fixed, moving, wm, svg)
+    with Image.open(png) as a, Image.open(svg.with_suffix(".png")) as b:
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+    with pytest.raises(ValueError, match="share a grid"):
+        _plot_registration_paired(fixed, moving[:-1], wm, tmp_path / "invalid.png")

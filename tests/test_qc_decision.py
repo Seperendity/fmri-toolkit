@@ -237,7 +237,7 @@ def test_qcrecord_json_round_trip(tmp_path):
     loaded = QCRecord.load(path)
     assert loaded == record
     payload = json.loads(path.read_text())
-    assert payload["schema_version"] == 1
+    assert payload["schema_version"] == 2
     assert payload["verdict"] == "REVIEW"
 
 
@@ -252,3 +252,13 @@ def test_save_is_atomic_and_preserves_human_labels_on_rewrite(tmp_path):
     reloaded = QCRecord.load(path)
     assert reloaded.human_label == "pass"
     assert reloaded.human_reviewer == "expert_a"
+
+
+def test_schema_one_records_remain_readable():
+    payload = _record(visual=[VisualFinding(checkpoint="bold_to_t1",
+                                           verdict=CheckpointVerdict.PASS)]).to_dict()
+    payload["schema_version"] = 1
+    payload["visual"][0].pop("provenance")
+    loaded = QCRecord.from_dict(payload)
+    assert loaded.visual[0].provenance == {}
+    assert loaded.verdict.value == payload["verdict"]

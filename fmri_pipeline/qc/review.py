@@ -2,7 +2,7 @@
 
 The automated judge only screens runs; this module closes the loop:
 
-- :func:`label_run` writes the final human verdict into a QCRecord;
+- :func:`label_run` appends version-bound human annotation events;
 - :func:`write_review_html` renders a self-contained HTML page listing the
   runs that need attention (FAIL first, then REVIEW), with metrics,
   agent findings, and embedded QC images;
@@ -15,11 +15,15 @@ from __future__ import annotations
 import base64
 import csv
 import html
+import json
+import shlex
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from .decision import QCRecord, Verdict
+from .annotations import (append_events, migrate_legacy, read_events, refresh_compatibility)
+from .evidence import fingerprint, verified_snapshot
 from .judge import JUDGE_DIRNAME
 
 ALLOWED_LABELS = ("pass", "fail", "uncertain")
@@ -45,8 +49,11 @@ def load_records(config: Any) -> List[QCRecord]:
             f"no QC records found; run fmri-agent qc-judge first: {judge_dir}"
         )
     records = []
+    events = read_events(judge_dir)
     for path in sorted(judge_dir.glob("run-*.json")):
-        records.append(QCRecord.load(path))
+        record = QCRecord.load(path)
+        refresh_compatibility(record, events)
+        records.append(record)
     return records
 
 
@@ -57,14 +64,29 @@ def label_runs(
     label: str,
     reviewer: str,
     note: Optional[str] = None,
+    checkpoint: Optional[str] = None,
+    evidence_id: Optional[str] = None,
+    adjudicate: bool = False,
+    based_on: Sequence[str] = (),
+    model_visible: Optional[bool] = None,
 ) -> List[QCRecord]:
-    """Write the human verdict for several runs (all-or-nothing).
+    """Commit one annotation batch atomically; run JSON fields are compatibility views.
 
     Every run's record must exist before anything is written; otherwise the
     call raises without modifying any record. All labeled runs share one
     timestamp marking when this labeling decision was made.
     """
 
+    from ..agents.qc_prompt import CHECKPOINTS
+
+    if checkpoint is not None and checkpoint not in CHECKPOINTS:
+        raise ValueError("unsupported QC checkpoint")
+    if checkpoint is not None and not evidence_id:
+        raise ValueError("checkpoint labels require --evidence-id from the review page")
+    if adjudicate and checkpoint is None:
+        raise ValueError("adjudication requires a checkpoint and evidence ID")
+    if based_on and not adjudicate:
+        raise ValueError("--based-on requires --adjudicate")
     normalized = label.strip().lower()
     if normalized not in ALLOWED_LABELS:
         raise ValueError(
@@ -97,16 +119,34 @@ def label_runs(
             + f"; judged records live under {judge_dir}"
         )
     timestamp = datetime.now(timezone.utc).isoformat()
-    records: List[QCRecord] = []
-    for run in ordered:
-        record_path = record_paths[run]
-        record = QCRecord.load(record_path)
-        record.human_label = normalized
-        record.human_reviewer = reviewer.strip()
-        record.human_note = note.strip() if note else None
-        record.human_timestamp_utc = timestamp
-        record.save(record_path)
-        records.append(record)
+    records = [QCRecord.load(record_paths[run]) for run in ordered]
+    entries = []
+    for record in records:
+        manifest = record.provenance.get("evidence", {}).get(checkpoint, {})
+        current_id = (manifest.get("evidence_id") if checkpoint else
+                      record.provenance.get("evidence_id"))
+        if evidence_id is not None and current_id != evidence_id:
+            raise ValueError(f"stale evidence ID for run {record.run}; regenerate the review page")
+        if checkpoint:
+            verified_snapshot(judge_dir, manifest)
+            if not manifest.get("complete") and normalized != "uncertain":
+                raise ValueError("incomplete evidence can only receive an uncertain annotation")
+        entries.append({
+            "subject": record.subject, "session": record.session, "run": record.run,
+            "checkpoint": checkpoint or "run", "evidence_id": current_id,
+            "rubric_version": manifest.get("rubric_version"), "label": normalized,
+            "reviewer": reviewer.strip(), "note": note.strip() if note else None,
+            "timestamp_utc": timestamp, "model_visible": model_visible,
+            "kind": "adjudication" if adjudicate else "annotation",
+            "based_on": list(based_on),
+        })
+    # Validate all cases before committing one authoritative batch transaction.
+    append_events(judge_dir, entries, legacy_records=records)
+    if checkpoint is None:
+        events = read_events(judge_dir)
+        for record in records:
+            refresh_compatibility(record, events)
+            record.save(record_paths[record.run])
     return records
 
 
@@ -117,10 +157,18 @@ def label_run(
     label: str,
     reviewer: str,
     note: Optional[str] = None,
+    checkpoint: Optional[str] = None,
+    evidence_id: Optional[str] = None,
+    adjudicate: bool = False,
+    based_on: Sequence[str] = (),
+    model_visible: Optional[bool] = None,
 ) -> QCRecord:
-    """Write the human verdict for one run into its QCRecord (atomic)."""
+    """Append one human opinion, optionally scoped to a visual checkpoint."""
 
-    return label_runs(config, runs=[run], label=label, reviewer=reviewer, note=note)[0]
+    return label_runs(config, runs=[run], label=label, reviewer=reviewer, note=note,
+                      checkpoint=checkpoint, evidence_id=evidence_id,
+                      adjudicate=adjudicate, based_on=based_on,
+                      model_visible=model_visible)[0]
 
 
 def export_records_csv(config: Any, output: Optional[Path] = None) -> Path:
@@ -206,6 +254,17 @@ def _embed_image(path: Path) -> Optional[str]:
 
 
 def _record_images(config: Any, record: QCRecord) -> List[Dict[str, str]]:
+    evidence = record.provenance.get("evidence", {})
+    if evidence:
+        rendered = []
+        for manifest in evidence.values():
+            for path in verified_snapshot(_judge_dir(config), manifest):
+                if any(item["name"] == path.name and item["problem"] for item in manifest["images"]):
+                    continue
+                data_url = _embed_image(path)
+                if data_url:
+                    rendered.append({"name": path.name, "data_url": data_url})
+        return rendered
     reportlet_dir = (
         Path(config.data["outputs"]["qc_dir"]).expanduser().resolve()
         / "reportlets"
@@ -299,9 +358,16 @@ def _render_record_section(
 
 
 def write_review_html(
-    config: Any, *, include_pass: bool = False, output: Optional[Path] = None
+    config: Any, *, include_pass: bool = False, output: Optional[Path] = None,
+    blind: bool = False, checkpoint: Optional[str] = None, seed: int = 0,
 ) -> Path:
     """Render the self-contained human-review page."""
+
+    if blind:
+        return write_blind_review_html(config, checkpoint=checkpoint or "bold_to_t1",
+                                       output=output, seed=seed)
+    if checkpoint is not None:
+        raise ValueError("checkpoint-specific pages currently require --blind")
 
     records = load_records(config)
     if not records:
@@ -389,3 +455,75 @@ def review_status(config: Any) -> Dict[str, Any]:
         "verdicts": counts,
         "pending_human_review": pending,
     }
+
+
+def export_annotations_csv(config: Any, output: Optional[Path] = None) -> Path:
+    """Export one row per event, retaining revisions and expert disagreements."""
+    records = load_records(config)
+    directory = _judge_dir(config)
+    migrate_legacy(directory, records)
+    events = read_events(directory)
+    destination = Path(output) if output else directory / "qc_annotations.csv"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fields = ["event_id", "subject", "session", "run", "checkpoint", "evidence_id",
+              "rubric_version", "reviewer", "label", "kind", "timestamp_utc", "note",
+              "model_visible", "supersedes", "based_on"]
+    with destination.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        for event in events:
+            row = {key: event.get(key) for key in fields}
+            row["based_on"] = json.dumps(row["based_on"] or [])
+            writer.writerow(row)
+    return destination
+
+
+def write_blind_review_html(config: Any, *, checkpoint: str = "bold_to_t1",
+                            output: Optional[Path] = None, seed: int = 0) -> Path:
+    """A separate rendering path: no model answers even in hidden HTML or order."""
+    from ..agents.qc_prompt import CHECKPOINTS
+
+    if checkpoint not in CHECKPOINTS:
+        raise ValueError("unsupported QC checkpoint")
+    records = load_records(config)
+    if not records:
+        raise ValueError("no QC records to render")
+    records.sort(key=lambda item: fingerprint([seed, item.subject, item.session, item.run]))
+    sections = []
+    for record in records:
+        manifest = record.provenance.get("evidence", {}).get(checkpoint)
+        if not manifest:
+            raise ValueError("blind review requires frozen evidence; run qc-judge again first")
+        images = []
+        for path in verified_snapshot(_judge_dir(config), manifest):
+            problem = next(item["problem"] for item in manifest["images"] if item["name"] == path.name)
+            if not problem:
+                images.append(f'<figure><img src="{_embed_image(path)}">'
+                              f'<figcaption>{html.escape(path.name)}</figcaption></figure>')
+        command = shlex.join([
+            "fmri-agent", "qc-label", "--config", str(getattr(config, "source", None) or "PIPELINE.yaml"), "--run", record.run,
+            "--checkpoint", checkpoint, "--evidence-id", manifest["evidence_id"],
+            "--label", "uncertain", "--reviewer", "YOUR_NAME", "--blind",
+        ])
+        unavailable = "" if manifest["complete"] else "<p>Required evidence is incomplete; record uncertain.</p>"
+        sections.append(
+            f'<section><h2>{html.escape(record.subject)} / {html.escape(record.session)} / '
+            f'run {html.escape(record.run)}</h2>{unavailable}'
+            f'<pre>{html.escape(manifest["rubric"])}</pre>{"".join(images)}'
+            '<p>Choose pass, fail, or uncertain and replace the example label below.</p>'
+            f'<pre>{html.escape(command)}</pre></section>'
+        )
+    document = ('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+                '<title>Blind checkpoint QC review</title><style>'
+                'body{font-family:sans-serif;max-width:1200px;margin:2rem auto;padding:1rem}'
+                'section{border-top:1px solid #ccc;padding:1rem 0}'
+                'img{max-width:100%}pre{white-space:pre-wrap;overflow-wrap:anywhere}'
+                '</style></head><body><h1>Blind checkpoint QC review</h1>'
+                f'<p>Checkpoint: {html.escape(checkpoint)}; {len(records)} cases; seed {seed}.</p>'
+                + ''.join(sections) + '</body></html>')
+    destination = Path(output) if output else _judge_dir(config) / f"human_review_blind_{checkpoint}.html"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_suffix(destination.suffix + ".tmp")
+    temporary.write_text(document, encoding="utf-8")
+    temporary.replace(destination)
+    return destination

@@ -473,3 +473,21 @@ def test_qc_judge_section_is_optional_and_validated(tmp_path):
     data["qc_judge"]["thresholds"] = {"mean_fd_mm": "0.3"}
     with pytest.raises(ConfigError, match="thresholds must map"):
         PipelineConfig.from_dict(data)
+
+
+@pytest.mark.parametrize("options", [
+    {"registration_view": "unknown"}, {"enable_thinking": "false"},
+    {"max_tokens": 0}, {"max_tokens": True}, {"max_tokens": 1.5},
+    {"provider": "deepseek", "enable_thinking": True},
+])
+def test_qc_visual_diagnostic_options_reject_invalid_values(tmp_path, options):
+    data = minimal_config(tmp_path)
+    data["qc_judge"] = {"visual": options}
+    with pytest.raises(ConfigError):
+        PipelineConfig.from_dict(data)
+
+
+def test_qc_visual_paired_options_are_accepted(tmp_path):
+    data = minimal_config(tmp_path)
+    data["qc_judge"] = {"visual": {"registration_view": "paired", "enable_thinking": True, "max_tokens": 8192}}
+    PipelineConfig.from_dict(data)

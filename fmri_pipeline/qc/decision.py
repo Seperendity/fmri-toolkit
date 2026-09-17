@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import json
 import math
+import tempfile
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
-RECORD_SCHEMA_VERSION = 1
+RECORD_SCHEMA_VERSION = 2
 
 
 class Verdict(str, Enum):
@@ -63,6 +64,7 @@ class VisualFinding:
     reason: Optional[str] = None
     model: Optional[str] = None
     images: List[str] = field(default_factory=list)
+    provenance: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -72,6 +74,7 @@ class VisualFinding:
             "reason": self.reason,
             "model": self.model,
             "images": list(self.images),
+            "provenance": dict(self.provenance),
         }
 
     @classmethod
@@ -86,6 +89,7 @@ class VisualFinding:
             reason=data.get("reason"),
             model=data.get("model"),
             images=list(data.get("images", [])),
+            provenance=dict(data.get("provenance", {})),
         )
 
 
@@ -149,10 +153,18 @@ class QCRecord:
 
     def save(self, path: Path) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(path.suffix + ".tmp")
-        with temporary.open("w", encoding="utf-8") as handle:
-            json.dump(self.to_dict(), handle, indent=2, ensure_ascii=False)
-        temporary.replace(path)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                         dir=path.parent, delete=False) as handle:
+            temporary = Path(handle.name)
+            try:
+                json.dump(self.to_dict(), handle, indent=2, ensure_ascii=False)
+            except Exception:
+                temporary.unlink(missing_ok=True)
+                raise
+        try:
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
         return path
 
     @classmethod

@@ -62,6 +62,7 @@ from .qc.batch_judge import judge_batch
 from .qc.decision import ANOMALY_Z_THRESHOLD
 from .qc.judge import judge_session
 from .qc.review import (
+    export_annotations_csv,
     export_records_csv,
     label_runs,
     review_status,
@@ -1164,12 +1165,19 @@ def _qc_label(args: argparse.Namespace) -> int:
         label=args.label,
         reviewer=args.reviewer,
         note=args.note,
+        checkpoint=args.checkpoint, evidence_id=args.evidence_id,
+        adjudicate=args.adjudicate, based_on=args.based_on or (),
+        model_visible=False if args.blind else None,
     )
     print(
         json.dumps(
             {
+                "checkpoint": args.checkpoint or "run",
+                "annotation_label": args.label,
+                "annotation_reviewer": args.reviewer,
                 "labeled": [
-                    {
+                    {"run": record.run, "evidence_id": args.evidence_id}
+                    if args.checkpoint else {
                         "run": record.run,
                         "human_label": record.human_label,
                         "human_reviewer": record.human_reviewer,
@@ -1201,9 +1209,13 @@ def _qc_review(args: argparse.Namespace) -> int:
     )
     html_path = write_review_html(
         config,
-        include_pass=bool(args.include_pass),
-        output=output,
+        include_pass=bool(args.include_pass), output=output,
+        blind=args.blind, checkpoint=args.checkpoint, seed=args.seed,
     )
+    if args.blind:
+        print(json.dumps({"total": status["total"], "html_report": str(html_path),
+                          "blind": True}, indent=2))
+        return 0
     export_path = export_records_csv(config)
     print(
         json.dumps(
@@ -1226,7 +1238,8 @@ def _qc_export(args: argparse.Namespace) -> int:
     output = (
         Path(args.output).expanduser().resolve() if args.output else None
     )
-    path = export_records_csv(config, output=output)
+    exporter = export_annotations_csv if args.format == "annotations" else export_records_csv
+    path = exporter(config, output=output)
     print(json.dumps({"csv_export": str(path)}, indent=2))
     return 0
 
@@ -1600,6 +1613,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--reviewer", required=True, help="who made this call (provenance)"
     )
     qc_label.add_argument("--note", help="optional free-text justification")
+    qc_label.add_argument("--checkpoint", choices=("t1_extraction", "bold_to_t1"))
+    qc_label.add_argument("--evidence-id", help="frozen evidence ID from the review page")
+    qc_label.add_argument("--blind", action="store_true", help="record that model judgments were hidden")
+    qc_label.add_argument("--adjudicate", action="store_true")
+    qc_label.add_argument("--based-on", nargs="+", help="current expert event IDs for adjudication")
     qc_label.set_defaults(handler=_qc_label)
 
     qc_review = subparsers.add_parser(
@@ -1613,6 +1631,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also list PASS runs in the review page",
     )
+    qc_review.add_argument("--blind", action="store_true", help="all cases, frozen evidence, no model answers")
+    qc_review.add_argument("--checkpoint", choices=("t1_extraction", "bold_to_t1"),
+                           help="blind mode only; default bold_to_t1")
+    qc_review.add_argument("--seed", type=int, default=0, help="blind case-order seed")
     qc_review.set_defaults(handler=_qc_review)
 
     qc_export = subparsers.add_parser(
@@ -1621,6 +1643,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     qc_export.add_argument("--config", required=True)
     qc_export.add_argument("--output", help="destination CSV path")
+    qc_export.add_argument("--format", choices=("records", "annotations"), default="records")
     qc_export.set_defaults(handler=_qc_export)
 
 
